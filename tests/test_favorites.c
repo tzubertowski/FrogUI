@@ -13,8 +13,10 @@
  */
 #include "../favorites.h"
 #include <assert.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 
 #ifndef FAVORITES_FILE
 #error "build with -DFAVORITES_FILE='\"/tmp/frogui_favorites_test.txt\"'"
@@ -57,6 +59,41 @@ int main(void) {
     assert(strcmp(favorites_get_list()[1].game_name, name) == 0);
     assert(strcmp(favorites_get_list()[1].full_path, path) == 0);
     assert(strcmp(favorites_get_list()[2].game_name, "Metroid") == 0);
+
+    /* A save that fails part-way (full card, I/O error) must leave the
+     * previous file in place instead of a truncated one. Make the write
+     * fail by lowering the file size limit: it stops with EFBIG after 500
+     * bytes, while the 50 entries below take about 4200. */
+    remove(FAVORITES_FILE);
+    favorites_init();
+    for (int i = 0; i < 50; i++) {
+        snprintf(name, sizeof name, "Game %02d", i);
+        snprintf(path, sizeof path, "/mnt/sdcard/Roms/NES/%s.nes", name);
+        assert(favorites_toggle(CORE, name, path));
+    }
+
+    struct rlimit old, lim;
+    signal(SIGXFSZ, SIG_IGN);
+    assert(getrlimit(RLIMIT_FSIZE, &old) == 0);
+    lim = old;
+    lim.rlim_cur = 500;
+    assert(setrlimit(RLIMIT_FSIZE, &lim) == 0);
+    assert(!favorites_toggle(CORE, "Game 10", "/mnt/sdcard/Roms/NES/Game 10.nes"));
+    assert(setrlimit(RLIMIT_FSIZE, &old) == 0);
+
+    favorites_load();
+    if (favorites_get_count() != 50)
+        printf("after the failed save: %d favourites on disk, want 50\n",
+               favorites_get_count());
+    assert(favorites_get_count() == 50);
+    assert(favorites_is_favorited(CORE, "Game 10"));
+    assert(strcmp(favorites_get_list()[49].game_name, "Game 49") == 0);
+
+    /* With the limit gone, saving works again. */
+    assert(!favorites_toggle(CORE, "Game 10", "/mnt/sdcard/Roms/NES/Game 10.nes"));
+    favorites_load();
+    assert(favorites_get_count() == 49);
+    assert(!favorites_is_favorited(CORE, "Game 10"));
 
     remove(FAVORITES_FILE);
     puts("favorites: ok");

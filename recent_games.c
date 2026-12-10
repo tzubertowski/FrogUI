@@ -61,14 +61,19 @@ void recent_games_load(void) {
 }
 
 void recent_games_save(void) {
-    FILE *fp = fopen(HISTORY_FILE, "w");
+    // Write a temp file and rename it over the real one, so a failed or
+    // short write (full card, I/O error) keeps the previous file.
+    FILE *fp = fopen(HISTORY_FILE ".tmp", "w");
     if (!fp) return;
     
     for (int i = 0; i < recent_count; i++) {
         fprintf(fp, "%s|%s|%s\n", recent_games[i].core_name, recent_games[i].game_name, recent_games[i].full_path);
     }
     
-    fclose(fp);
+    int ok = !ferror(fp);
+    if (fclose(fp) != 0) ok = 0;
+    if (ok) rename(HISTORY_FILE ".tmp", HISTORY_FILE);
+    else    remove(HISTORY_FILE ".tmp");
 }
 
 void recent_games_add(const char *core_name, const char *game_name, const char *full_path) {

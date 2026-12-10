@@ -55,14 +55,19 @@ void favorites_load(void) {
 }
 
 void favorites_save(void) {
-    FILE *fp = fopen(FAVORITES_FILE, "w");
+    // Write a temp file and rename it over the real one, so a failed or
+    // short write (full card, I/O error) keeps the previous file.
+    FILE *fp = fopen(FAVORITES_FILE ".tmp", "w");
     if (!fp) return;
 
     for (int i = 0; i < favorite_count; i++) {
         fprintf(fp, "%s|%s|%s\n", favorites[i].core_name, favorites[i].game_name, favorites[i].full_path);
     }
 
-    fclose(fp);
+    int ok = !ferror(fp);
+    if (fclose(fp) != 0) ok = 0;
+    if (ok) rename(FAVORITES_FILE ".tmp", FAVORITES_FILE);
+    else    remove(FAVORITES_FILE ".tmp");
 }
 
 bool favorites_toggle(const char *core_name, const char *game_name, const char *full_path) {

@@ -13,8 +13,10 @@
  */
 #include "../recent_games.h"
 #include <assert.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 
 #define CORE "/mnt/sdcard/cubegm/cores/fceumm_libretro.so"
 
@@ -53,6 +55,42 @@ int main(void) {
     assert(strcmp(recent_games_get_list()[1].game_name, name) == 0);
     assert(strcmp(recent_games_get_list()[1].full_path, path) == 0);
     assert(strcmp(recent_games_get_list()[2].game_name, "Zelda") == 0);
+
+    /* A save that fails part-way (full card, I/O error) must leave the
+     * previous file in place instead of a truncated one. Make the write
+     * fail by lowering the file size limit: it stops with EFBIG after 300
+     * bytes, while the 10 entries below take about 850. */
+    remove(HISTORY_FILE);
+    recent_games_init();
+    for (int i = 0; i < MAX_RECENT_GAMES; i++) {
+        snprintf(name, sizeof name, "Game %02d", i);
+        snprintf(path, sizeof path, "/mnt/sdcard/Roms/NES/%s.nes", name);
+        recent_games_add(CORE, name, path);
+    }
+
+    struct rlimit old, lim;
+    signal(SIGXFSZ, SIG_IGN);
+    assert(getrlimit(RLIMIT_FSIZE, &old) == 0);
+    lim = old;
+    lim.rlim_cur = 300;
+    assert(setrlimit(RLIMIT_FSIZE, &lim) == 0);
+    recent_games_add(CORE, "New Game", "/mnt/sdcard/Roms/NES/New Game.nes");
+    assert(setrlimit(RLIMIT_FSIZE, &old) == 0);
+
+    recent_games_load();
+    if (recent_games_get_count() != MAX_RECENT_GAMES)
+        printf("after the failed save: %d games on disk, want %d\n",
+               recent_games_get_count(), MAX_RECENT_GAMES);
+    assert(recent_games_get_count() == MAX_RECENT_GAMES);
+    assert(strcmp(recent_games_get_list()[0].game_name, "Game 09") == 0);
+    assert(strcmp(recent_games_get_list()[MAX_RECENT_GAMES - 1].game_name, "Game 00") == 0);
+
+    /* With the limit gone, saving works again. */
+    recent_games_add(CORE, "New Game", "/mnt/sdcard/Roms/NES/New Game.nes");
+    recent_games_load();
+    assert(recent_games_get_count() == MAX_RECENT_GAMES);
+    assert(strcmp(recent_games_get_list()[0].game_name, "New Game") == 0);
+    assert(strcmp(recent_games_get_list()[MAX_RECENT_GAMES - 1].game_name, "Game 01") == 0);
 
     remove(HISTORY_FILE);
     puts("recent_games: ok");
