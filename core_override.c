@@ -6,7 +6,9 @@
 #include <string.h>
 #include "core_override.h"
 
+#ifndef OVERRIDE_FILE
 #define OVERRIDE_FILE "/mnt/sdcard/frogui/core_overrides.txt"
+#endif
 #define MAX_OVERRIDES 512
 #define KEY_LEN       512
 #define CORE_LEN      256
@@ -33,8 +35,7 @@ void core_override_load(void) {
     if (!f) return;
     char line[KEY_LEN + CORE_LEN + 2];
     while (override_count < MAX_OVERRIDES && fgets(line, sizeof(line), f)) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = '\0';
+        line[strcspn(line, "\r\n")] = '\0';
         char *bar = strchr(line, '|');
         if (!bar) continue;
         *bar = '\0';
