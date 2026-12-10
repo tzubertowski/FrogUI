@@ -129,7 +129,8 @@ static int apply_field(ThemeProfile *p, const char *key, JsonValue *v) {
 }
 
 static int parse(const char *src, ThemeProfile *p) {
-    Json j = { src };
+    /* Skip a UTF-8 byte order mark that some editors put in front of the text. */
+    Json j = { strncmp(src, "\xEF\xBB\xBF", 3) == 0 ? src + 3 : src };
     ws(&j);
     if (*j.p++ != '{') return 0;
     ws(&j);
