@@ -8,7 +8,10 @@
 #include <ctype.h>
 #include "ext_filter.h"
 
+/* Overridable so the host test can point it at a scratch file. */
+#ifndef FILTERS_FILE
 #define FILTERS_FILE "/mnt/sdcard/frogui/ext_filters.txt"
+#endif
 
 typedef struct {
     char folder[32];
@@ -89,7 +92,8 @@ static void save_file(void) {
     FILE *f = fopen(FILTERS_FILE, "w");
     if (!f) return;
     for (int i = 0; i < filter_count; i++) {
-        if (filters[i].ext_count == 0) continue;
+        /* An emptied list is saved too ("folder|1|"): skipping it let the
+         * built-in defaults of that folder reappear on the next boot. */
         fprintf(f, "%s|%d|", filters[i].folder, filters[i].enabled ? 1 : 0);
         for (int e = 0; e < filters[i].ext_count; e++)
             fprintf(f, "%s%s", e ? "," : "", filters[i].exts[e]);
@@ -154,7 +158,9 @@ void ext_filter_load(void) {
         if (!bar2) continue;
         *bar2 = '\0';
         char *list = bar2 + 1;
-        if (line[0] == '\0' || list[0] == '\0') continue;
+        /* An empty list is valid: the user removed every extension, which
+         * must override the folder's built-in defaults. */
+        if (line[0] == '\0') continue;
         ExtFilter *fl = find(line);        /* defaults may already exist */
         if (!fl) fl = find_or_create(line);
         if (!fl) continue;
