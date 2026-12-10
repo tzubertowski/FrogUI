@@ -6,7 +6,9 @@
 #include <string.h>
 #include "core_override.h"
 
+#ifndef OVERRIDE_FILE
 #define OVERRIDE_FILE "/mnt/sdcard/frogui/core_overrides.txt"
+#endif
 #define MAX_OVERRIDES 512
 #define KEY_LEN       512
 #define CORE_LEN      256
@@ -20,11 +22,16 @@ static Override overrides[MAX_OVERRIDES];
 static int override_count = 0;
 
 static void save_file(void) {
-    FILE *f = fopen(OVERRIDE_FILE, "w");
+    /* Write a temp file and rename it over the real one, so a failed or
+     * short write (full card, I/O error) keeps the previous file. */
+    FILE *f = fopen(OVERRIDE_FILE ".tmp", "w");
     if (!f) return;
     for (int i = 0; i < override_count; i++)
         fprintf(f, "%s|%s\n", overrides[i].key, overrides[i].core);
-    fclose(f);
+    int ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    if (ok) rename(OVERRIDE_FILE ".tmp", OVERRIDE_FILE);
+    else    remove(OVERRIDE_FILE ".tmp");
 }
 
 void core_override_load(void) {
@@ -33,8 +40,7 @@ void core_override_load(void) {
     if (!f) return;
     char line[KEY_LEN + CORE_LEN + 2];
     while (override_count < MAX_OVERRIDES && fgets(line, sizeof(line), f)) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = '\0';
+        line[strcspn(line, "\r\n")] = '\0';
         char *bar = strchr(line, '|');
         if (!bar) continue;
         *bar = '\0';
