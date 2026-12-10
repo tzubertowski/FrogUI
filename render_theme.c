@@ -281,7 +281,11 @@ static void lowercase(char *s) {
 static void parse_scheme(FILE *file) {
     char line[SCHEME_LINE_MAX], section[32] = "";
     size_t total = 0;
+    unsigned char bom[3];
     parsing_base = current;
+    /* Some editors put a UTF-8 byte order mark in front of the first section. */
+    if (fread(bom, 1, sizeof bom, file) != sizeof bom || memcmp(bom, "\xEF\xBB\xBF", 3) != 0)
+        rewind(file);
     while (fgets(line, sizeof line, file)) {
         total += strlen(line);
         if (total > 8192) return;
