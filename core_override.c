@@ -22,11 +22,16 @@ static Override overrides[MAX_OVERRIDES];
 static int override_count = 0;
 
 static void save_file(void) {
-    FILE *f = fopen(OVERRIDE_FILE, "w");
+    /* Write a temp file and rename it over the real one, so a failed or
+     * short write (full card, I/O error) keeps the previous file. */
+    FILE *f = fopen(OVERRIDE_FILE ".tmp", "w");
     if (!f) return;
     for (int i = 0; i < override_count; i++)
         fprintf(f, "%s|%s\n", overrides[i].key, overrides[i].core);
-    fclose(f);
+    int ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    if (ok) rename(OVERRIDE_FILE ".tmp", OVERRIDE_FILE);
+    else    remove(OVERRIDE_FILE ".tmp");
 }
 
 void core_override_load(void) {
