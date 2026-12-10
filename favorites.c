@@ -2,7 +2,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef FAVORITES_FILE
 #define FAVORITES_FILE "/mnt/sdcard/frogui/favorites.txt"
+#endif
 
 // Favorites state
 static FavoriteGame favorites[MAX_FAVORITES];
@@ -21,7 +23,9 @@ void favorites_load(void) {
     }
 
     favorite_count = 0;
-    char line[512];
+    /* Room for the longest line favorites_save() can write. */
+    char line[sizeof(favorites[0].core_name) + sizeof(favorites[0].game_name) +
+              sizeof(favorites[0].full_path) + 2];
 
     while (fgets(line, sizeof(line), fp) && favorite_count < MAX_FAVORITES) {
         // Remove newline
@@ -51,14 +55,19 @@ void favorites_load(void) {
 }
 
 void favorites_save(void) {
-    FILE *fp = fopen(FAVORITES_FILE, "w");
+    // Write a temp file and rename it over the real one, so a failed or
+    // short write (full card, I/O error) keeps the previous file.
+    FILE *fp = fopen(FAVORITES_FILE ".tmp", "w");
     if (!fp) return;
 
     for (int i = 0; i < favorite_count; i++) {
         fprintf(fp, "%s|%s|%s\n", favorites[i].core_name, favorites[i].game_name, favorites[i].full_path);
     }
 
-    fclose(fp);
+    int ok = !ferror(fp);
+    if (fclose(fp) != 0) ok = 0;
+    if (ok) rename(FAVORITES_FILE ".tmp", FAVORITES_FILE);
+    else    remove(FAVORITES_FILE ".tmp");
 }
 
 bool favorites_toggle(const char *core_name, const char *game_name, const char *full_path) {

@@ -2,7 +2,9 @@
 #define RECENT_GAMES_H
 
 #define MAX_RECENT_GAMES 10
+#ifndef HISTORY_FILE
 #define HISTORY_FILE "/mnt/sdcard/game_history.txt"
+#endif
 
 // Recent games structure
 typedef struct {

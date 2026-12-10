@@ -19,7 +19,9 @@ void recent_games_load(void) {
     }
     
     recent_count = 0;
-    char line[512];
+    /* Room for the longest line recent_games_save() can write. */
+    char line[sizeof(recent_games[0].core_name) + sizeof(recent_games[0].game_name) +
+              sizeof(recent_games[0].full_path) + 2];
     
     while (fgets(line, sizeof(line), fp) && recent_count < MAX_RECENT_GAMES) {
         // Remove newline
@@ -59,14 +61,19 @@ void recent_games_load(void) {
 }
 
 void recent_games_save(void) {
-    FILE *fp = fopen(HISTORY_FILE, "w");
+    // Write a temp file and rename it over the real one, so a failed or
+    // short write (full card, I/O error) keeps the previous file.
+    FILE *fp = fopen(HISTORY_FILE ".tmp", "w");
     if (!fp) return;
     
     for (int i = 0; i < recent_count; i++) {
         fprintf(fp, "%s|%s|%s\n", recent_games[i].core_name, recent_games[i].game_name, recent_games[i].full_path);
     }
     
-    fclose(fp);
+    int ok = !ferror(fp);
+    if (fclose(fp) != 0) ok = 0;
+    if (ok) rename(HISTORY_FILE ".tmp", HISTORY_FILE);
+    else    remove(HISTORY_FILE ".tmp");
 }
 
 void recent_games_add(const char *core_name, const char *game_name, const char *full_path) {
@@ -80,9 +87,10 @@ void recent_games_add(const char *core_name, const char *game_name, const char *
         }
     }
     
-    // If exists, move to top
+    // If exists, move to top and point it at the file that was just launched
     if (existing_index >= 0) {
         RecentGame temp = recent_games[existing_index];
+        strncpy(temp.full_path, full_path, sizeof(temp.full_path) - 1);
         for (int i = existing_index; i > 0; i--) {
             recent_games[i] = recent_games[i - 1];
         }
