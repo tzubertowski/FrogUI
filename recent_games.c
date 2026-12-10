@@ -87,9 +87,10 @@ void recent_games_add(const char *core_name, const char *game_name, const char *
         }
     }
     
-    // If exists, move to top
+    // If exists, move to top and point it at the file that was just launched
     if (existing_index >= 0) {
         RecentGame temp = recent_games[existing_index];
+        strncpy(temp.full_path, full_path, sizeof(temp.full_path) - 1);
         for (int i = existing_index; i > 0; i--) {
             recent_games[i] = recent_games[i - 1];
         }

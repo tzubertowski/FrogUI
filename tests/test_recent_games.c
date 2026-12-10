@@ -56,6 +56,41 @@ int main(void) {
     assert(strcmp(recent_games_get_list()[1].full_path, path) == 0);
     assert(strcmp(recent_games_get_list()[2].game_name, "Zelda") == 0);
 
+    /* Playing a game again moves it to the top and makes the entry point at
+     * the file that was just launched, so A on the Recents entry starts what
+     * the player played last (another folder, or another file with the same
+     * base name such as Game.cue and Game.bin). */
+    remove(HISTORY_FILE);
+    recent_games_init();
+    recent_games_add(CORE, "Tetris", "/mnt/sdcard/Roms/GB/Tetris.gb");
+    recent_games_add(CORE, "Metroid", "/mnt/sdcard/Roms/NES/Metroid.nes");
+    recent_games_add(CORE, "Tetris", "/mnt/sdcard/Roms/GB/Hacks/Tetris.gb");
+    recent_games_load();
+    assert(recent_games_get_count() == 2);
+    assert(strcmp(recent_games_get_list()[0].game_name, "Tetris") == 0);
+    if (strcmp(recent_games_get_list()[0].full_path,
+               "/mnt/sdcard/Roms/GB/Hacks/Tetris.gb") != 0)
+        printf("replayed entry keeps path %s\n", recent_games_get_list()[0].full_path);
+    assert(strcmp(recent_games_get_list()[0].full_path,
+                  "/mnt/sdcard/Roms/GB/Hacks/Tetris.gb") == 0);
+
+    /* An entry from the old "core|game" file format has no path. Playing it
+     * again must fill the path in. */
+    FILE *f = fopen(HISTORY_FILE, "w");
+    assert(f);
+    fprintf(f, "%s|Tetris\n", CORE);
+    fclose(f);
+    recent_games_load();
+    assert(recent_games_get_count() == 1);
+    assert(recent_games_get_list()[0].full_path[0] == '\0');
+    recent_games_add(CORE, "Tetris", "/mnt/sdcard/Roms/GB/Tetris.gb");
+    recent_games_load();
+    assert(recent_games_get_count() == 1);
+    if (recent_games_get_list()[0].full_path[0] == '\0')
+        printf("replayed old-format entry still has no path\n");
+    assert(strcmp(recent_games_get_list()[0].full_path,
+                  "/mnt/sdcard/Roms/GB/Tetris.gb") == 0);
+
     /* A save that fails part-way (full card, I/O error) must leave the
      * previous file in place instead of a truncated one. Make the write
      * fail by lowering the file size limit: it stops with EFBIG after 300
