@@ -369,7 +369,8 @@ void render_theme_load(const char *style_name, const char *scheme_name) {
     if (style_name && strcmp(style_name, "prominimal") == 0)
         current.selected_radius = 5;
     load_file(style_name);
-    if (scheme_name && valid_style_name(scheme_name) && strcmp(scheme_name, style_name) != 0) {
+    if (scheme_name && valid_style_name(scheme_name) &&
+        strlen(scheme_name) < sizeof current.scheme_name && strcmp(scheme_name, style_name) != 0) {
         snprintf(current.scheme_name, sizeof current.scheme_name, "%s", scheme_name);
         load_file(scheme_name);
     }
