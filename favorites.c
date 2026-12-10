@@ -2,7 +2,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef FAVORITES_FILE
 #define FAVORITES_FILE "/mnt/sdcard/frogui/favorites.txt"
+#endif
 
 // Favorites state
 static FavoriteGame favorites[MAX_FAVORITES];
@@ -21,7 +23,9 @@ void favorites_load(void) {
     }
 
     favorite_count = 0;
-    char line[512];
+    /* Room for the longest line favorites_save() can write. */
+    char line[sizeof(favorites[0].core_name) + sizeof(favorites[0].game_name) +
+              sizeof(favorites[0].full_path) + 2];
 
     while (fgets(line, sizeof(line), fp) && favorite_count < MAX_FAVORITES) {
         // Remove newline

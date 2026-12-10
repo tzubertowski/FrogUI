@@ -1,0 +1,60 @@
+/* Host test for recent_games.c. Build and run from the repository root:
+ *
+ *   cc -Wall -DHISTORY_FILE='"/tmp/frogui_history_test.txt"' \
+ *      -o /tmp/test_recent_games tests/test_recent_games.c recent_games.c \
+ *      && /tmp/test_recent_games
+ *
+ * Cross-build and run as mipsel under qemu-user:
+ *
+ *   mipsel-linux-gnu-gcc -mips32r2 -mhard-float -EL -Wall \
+ *      -DHISTORY_FILE='"/tmp/frogui_history_test.txt"' \
+ *      -o /tmp/test_recent_games_mips tests/test_recent_games.c recent_games.c
+ *   qemu-mipsel-static -cpu 74Kf -L /usr/mipsel-linux-gnu /tmp/test_recent_games_mips
+ */
+#include "../recent_games.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CORE "/mnt/sdcard/cubegm/cores/fceumm_libretro.so"
+
+int main(void) {
+    remove(HISTORY_FILE);
+    recent_games_init();
+    assert(recent_games_get_count() == 0);
+
+    /* A played game and its path survive a reload. */
+    recent_games_add(CORE, "Zelda", "/mnt/sdcard/Roms/NES/Zelda.nes");
+    recent_games_load();
+    assert(recent_games_get_count() == 1);
+    assert(strcmp(recent_games_get_list()[0].game_name, "Zelda") == 0);
+    assert(strcmp(recent_games_get_list()[0].full_path,
+                  "/mnt/sdcard/Roms/NES/Zelda.nes") == 0);
+
+    /* The structs hold a 255 character name and a 511 character path, and
+     * a FAT file name may be that long, so recent_games_save() can write a
+     * line of over 800 bytes. It must read back whole, with its path. */
+    char name[256], path[512];
+    memset(name, 'N', 230);
+    name[230] = '\0';
+    snprintf(path, sizeof path, "/mnt/sdcard/Roms/NES/%s.nes", name);
+    recent_games_add(CORE, name, path);
+    recent_games_add(CORE, "Metroid", "/mnt/sdcard/Roms/NES/Metroid.nes");
+
+    recent_games_load();
+    if (recent_games_get_count() != 3 ||
+        strcmp(recent_games_get_list()[1].full_path, path) != 0)
+        printf("after reload: %d games, long path is %zu bytes (want %zu)\n",
+               recent_games_get_count(),
+               recent_games_get_count() > 1 ? strlen(recent_games_get_list()[1].full_path) : (size_t)0,
+               strlen(path));
+    assert(recent_games_get_count() == 3);
+    assert(strcmp(recent_games_get_list()[0].game_name, "Metroid") == 0);
+    assert(strcmp(recent_games_get_list()[1].game_name, name) == 0);
+    assert(strcmp(recent_games_get_list()[1].full_path, path) == 0);
+    assert(strcmp(recent_games_get_list()[2].game_name, "Zelda") == 0);
+
+    remove(HISTORY_FILE);
+    puts("recent_games: ok");
+    return 0;
+}

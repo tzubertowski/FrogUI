@@ -19,7 +19,9 @@ void recent_games_load(void) {
     }
     
     recent_count = 0;
-    char line[512];
+    /* Room for the longest line recent_games_save() can write. */
+    char line[sizeof(recent_games[0].core_name) + sizeof(recent_games[0].game_name) +
+              sizeof(recent_games[0].full_path) + 2];
     
     while (fgets(line, sizeof(line), fp) && recent_count < MAX_RECENT_GAMES) {
         // Remove newline
