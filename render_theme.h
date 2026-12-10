@@ -70,7 +70,7 @@ typedef struct {
     int list_padding_bottom;
     RenderHomeLayout home_layout;
     char style_name[32];
-    char scheme_name[32];
+    char scheme_name[96]; /* holds the longest name the scheme scan accepts */
     char font_file[96];
     char background_image[96];
     uint16_t colours[RENDER_COLOUR_COUNT];
