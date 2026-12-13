@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -658,8 +659,28 @@ static bool usb_mode_raw_edge(FrogButton button, uint32_t raw) {
  * top-right is not reliably memory top-right and the active page is not always
  * page zero. Clear every memory corner on every virtual page. */
 static int frogui_stock_battery_indicator(void);
+static int frogui_battery_indicator_on(void);
+static int frogui_battery_warn_pct(void);
+static void fb1_clear_battery_zone_raw(void);
+/* fb1 is the panel's native buffer (480x854 portrait on the SF3500, glyph stored
+ * rotated), so find cubevol's real glyph rectangle instead of assuming a corner. */
+static void frogui_fb1g_log(const char *fmt, ...) {
+    char b[240]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    size_t n = strlen(b); if (n && b[n - 1] == '\n') b[n - 1] = 0;
+    dbg(b);
+}
+#define FB1G_LOG(...) frogui_fb1g_log(__VA_ARGS__)
+#include "fb1_glyph.h"
+/* The stock glyph is left alone only while it is both selected and enabled;
+ * with "Battery Indicator" off (or a custom glyph in use) it is wiped. */
 static void fb1_clear_battery_zone(void) {
-    if (frogui_stock_battery_indicator()) return;
+    if (frogui_stock_battery_indicator() && frogui_battery_indicator_on()) return;
+    fb1_clear_battery_zone_raw();
+}
+static void fb1_clear_battery_zone_raw(void) {
+    /* Preferred: wipe exactly cubevol's glyph rectangle (rotation-aware). Falls
+     * through to the old R36SX top-right mask only if no glyph can be found. */
+    if (fb1g_locate_throttled((unsigned)monotonic_ms())) { fb1g_hide(); return; }
     /* Persistent mmap + cached geometry: open/mmap ONCE. The old per-frame
      * open+ioctl+mmap+munmap+close stalled the loop (visible input lag).
      * Do not latch a failed first attempt: early boot may reach FrogUI before
@@ -757,19 +778,58 @@ static int read_adc(int slot) {
     return (n == 1) ? b : -1;
 }
 
+#include "battery_charge.h"
 static int g_batt_charging = 0;
+/* TEST HOOK, compiled out unless built with -DTF_FAKE_BATTERY: /mnt/sdcard/frogui/battery_fake.txt holding
+ * "<pct> [charging]" overrides the battery reading, to exercise the low-battery warning and the charging
+ * look.  Normal builds ignore the file. */
+static int tf_fake_battery(int *pct, int *charging) {
+#ifdef TF_FAKE_BATTERY
+    FILE *f = fopen("/mnt/sdcard/frogui/battery_fake.txt", "r");
+    int p = -1, c = 0, n;
+    if (!f) return 0;
+    n = fscanf(f, "%d %d", &p, &c);
+    fclose(f);
+    if (n < 1 || p < 0 || p > 100) return 0;
+    *pct = p; *charging = (n >= 2 && c) ? 1 : 0;
+    return 1;
+#else
+    (void)pct; (void)charging;
+    return 0;
+#endif
+}
+/* Current battery % straight from the ADC (no caching); -1 if unreadable. */
+static int frogui_battery_now(void) {
+    int fp, fc;
+    if (tf_fake_battery(&fp, &fc)) return fp;
+    int a1 = read_adc(0);
+    return a1 >= 0 ? raw_to_pct(a1) : -1;
+}
 int frogui_battery_charging(void) { return g_batt_charging; }
 int frogui_battery_color_mode(void);   /* defined after settings_battery_color */
 int frogui_battery_pct(void) {
-    if (frogui_stock_battery_indicator()) return -1;
-    static int cached = -1, tick = 0;
+    /* Stock glyph selected and enabled: cubevol draws it, nothing to do. */
+    if (frogui_stock_battery_indicator() && frogui_battery_indicator_on()) return -1;
+    static int cached = -1, tick = 0, warn_on = 0;
     if (cached < 0 || (tick++ % 300) == 0) {
-        int a1 = read_adc(0), a5 = read_adc(1);
+        int a1 = read_adc(0), a5 = -1;
         cached = (a1 >= 0) ? raw_to_pct(a1) : -1;
-        g_batt_charging = (a5 >= 64) ? 1 : 0;
+        g_batt_charging = tf_charging_sample(read_adc, g_batt_charging, &a5);   /* cubevol's rule, see battery_charge.h */
+        tf_charge_log("frogui", a1, a5, g_batt_charging);
+        tf_fake_battery(&cached, &g_batt_charging);   /* test hook: no-op unless built with -DTF_FAKE_BATTERY */
     }
     fb1_clear_battery_zone();
-    return cached;
+    if (frogui_battery_indicator_on()) return cached;
+    /* "Battery Indicator" off: only the low-battery warning shows the glyph
+     * (appears at <= N%, clears 3 points above N or once charging). */
+    int w = frogui_battery_warn_pct();
+    if (w > 0 && cached >= 0) {
+        if (g_batt_charging || cached > w + 3) warn_on = 0;
+        else if (cached <= w) warn_on = 1;
+    } else {
+        warn_on = 0;
+    }
+    return warn_on ? cached : -1;
 }
 
 /* --- Input (via input.c / cubevol shmem) --- */
@@ -1084,6 +1144,9 @@ static int settings_stock_battery = 1;   /* cubevol's original fb1 indicator */
 static int settings_game_switcher = 1;  /* recents as box-art carousel: 0=off, 1=on */
 static int settings_apps_in_settings = 0;
 static int settings_rounded_screenshots = 0;
+static int settings_battery_indicator = 1;   /* master on/off for the battery glyph */
+static int settings_battery_warn = 0;        /* low-battery warning threshold %, 0 = off */
+static int settings_battery_opacity = 100;   /* battery image opacity %, 20-100 */
 static int settings_language;
 typedef struct {
     unsigned mask;
@@ -1121,6 +1184,9 @@ static void theme_sync_artwork_pack(void) {
 
 int frogui_battery_color_mode(void) { return settings_battery_color; }
 static int frogui_stock_battery_indicator(void) { return settings_stock_battery; }
+static int frogui_battery_indicator_on(void) { return settings_battery_indicator; }
+static int frogui_battery_warn_pct(void) { return settings_battery_warn; }
+int frogui_battery_opacity(void) { return settings_battery_opacity; }
 static int settings_load_recents = 0;   /* start FrogUI in the recents view: 0=off, 1=on */
 enum { RTC_YEAR, RTC_MONTH, RTC_DAY, RTC_HOUR, RTC_MINUTE, RTC_FIELD_COUNT };
 static bool settings_rtc_edit_active = false;
@@ -1194,7 +1260,7 @@ typedef struct {
 } SRow;
 
 static const SRow settings_rows[] = {
-    { RT_HEADER, "settings.appearance" }, { RT_UI_THEME, "UI theme" }, { RT_THEME_PACK, "settings.background_theme_pack" }, { RT_SETTINGS_LAYOUT, "Settings style" }, { RT_TOGGLE, "Decorative pills", &settings_pillboxes }, { RT_ICON_PACK, "settings.icon_pack" }, { RT_TOGGLE, "settings.center_text", &settings_center_text }, { RT_TOGGLE, "settings.friendly_system_names", &settings_friendly_names }, { RT_FONT, "settings.font" }, { RT_RANGE, "settings.font_size", &settings_font_size, 18, 26, 1 }, { RT_TOGGLE, "settings.battery_colour_mode", &settings_battery_color }, { RT_TOGGLE, "settings.stock_battery_indicator", &settings_stock_battery }, { RT_TOGGLE, "settings.background_images", &settings_backgrounds }, { RT_RANGE, "settings.background_dim", &settings_background_dim, 0, 100, 5 }, { RT_WALLPAPER, "settings.wallpaper" }, { RT_WALLFIT, "settings.background_image_fit" },
+    { RT_HEADER, "settings.appearance" }, { RT_UI_THEME, "UI theme" }, { RT_THEME_PACK, "settings.background_theme_pack" }, { RT_SETTINGS_LAYOUT, "Settings style" }, { RT_TOGGLE, "Decorative pills", &settings_pillboxes }, { RT_ICON_PACK, "settings.icon_pack" }, { RT_TOGGLE, "settings.center_text", &settings_center_text }, { RT_TOGGLE, "settings.friendly_system_names", &settings_friendly_names }, { RT_FONT, "settings.font" }, { RT_RANGE, "settings.font_size", &settings_font_size, 18, 26, 1 }, { RT_TOGGLE, "settings.battery_indicator", &settings_battery_indicator }, { RT_RANGE, "settings.low_battery_warning", &settings_battery_warn, 0, 50, 5 }, { RT_RANGE, "settings.battery_opacity", &settings_battery_opacity, 20, 100, 5 }, { RT_TOGGLE, "settings.battery_colour_mode", &settings_battery_color }, { RT_TOGGLE, "settings.stock_battery_indicator", &settings_stock_battery }, { RT_TOGGLE, "settings.background_images", &settings_backgrounds }, { RT_RANGE, "settings.background_dim", &settings_background_dim, 0, 100, 5 }, { RT_WALLPAPER, "settings.wallpaper" }, { RT_WALLFIT, "settings.background_image_fit" },
     { RT_HEADER, "settings.general" }, { RT_LANGUAGE, "settings.language", &settings_language }, { RT_RANGE, "settings.brightness", &settings_brightness, 0, 100, SETTINGS_BRIGHTNESS_STEP }, { RT_TOGGLE, "settings.animations", &settings_anim }, { RT_TOGGLE, "settings.menu_sounds", &settings_menu_sounds }, { RT_TOGGLE, "settings.hide_extensions", &settings_hide_extensions }, { RT_TOGGLE, "settings.hide_empty_folders", &settings_hide_empty },
     { RT_HEADER, "settings.library" }, { RT_TOGGLE, "Apps in Settings", &settings_apps_in_settings }, { RT_OPEN_APPS, "Open Apps" }, { RT_ROM_SOURCE, "settings.rom_source" }, { RT_OTG_STATUS, "settings.otg_storage" }, { RT_TOGGLE, "settings.game_switcher", &settings_game_switcher }, { RT_TOGGLE, "Rounded recents screenshots", &settings_rounded_screenshots }, { RT_TOGGLE, "settings.start_in_recents", &settings_load_recents },
     { RT_HEADER, "settings.gameplay" }, { RT_TOGGLE, "settings.quick_resume", &settings_quick_resume }, { RT_TOGGLE, "settings.autosave_autoload", &settings_autosave_autoload }, { RT_TOGGLE, "settings.custom_aspect_ratios", &settings_custom_aspect_ratios },
@@ -1629,6 +1695,18 @@ static void settings_volume_commit_final(void) {
 
 static void settings_save_file(void);
 
+/* "Battery Indicator" / "Stock Battery Indicator" just changed: act now instead of
+ * waiting for cubevol's next repaint. Wanted+stock -> put cubevol's last real paint back
+ * (fallback: our own glyph at the current level). Otherwise wipe it at once. */
+static void frogui_battery_glyph_apply(void) {
+    if (frogui_stock_battery_indicator() && frogui_battery_indicator_on()) {
+        if (fb1g_locate() && !fb1g_restore_stock())
+            fb1g_paint(frogui_battery_now());
+    } else {
+        fb1_clear_battery_zone();
+    }
+}
+
 static void settings_preview_row(const SRow *r) {
     if (!r) return;
     switch (r->type) {
@@ -1670,6 +1748,8 @@ static void settings_preview_row(const SRow *r) {
         break;
     case RT_TOGGLE:
         if (r->val == &settings_anim) banner_set_anim(settings_anim);
+        else if (r->val == &settings_battery_indicator || r->val == &settings_stock_battery)
+            frogui_battery_glyph_apply();
         break;
     default:
         break;
@@ -1818,6 +1898,14 @@ static void settings_load_file(void) {
             settings_battery_color = (strcmp(val, "on") == 0) ? 1 : 0;
         } else if (strcmp(line, "stock_battery") == 0) {
             settings_stock_battery = (strcmp(val, "on") == 0) ? 1 : 0;
+        } else if (strcmp(line, "battery_indicator") == 0) {
+            settings_battery_indicator = (strcmp(val, "off") == 0) ? 0 : 1;
+        } else if (strcmp(line, "battery_warn") == 0) {
+            int w = atoi(val);
+            settings_battery_warn = w < 0 ? 0 : (w > 100 ? 100 : w);
+        } else if (strcmp(line, "battery_opacity") == 0) {
+            int o = atoi(val);
+            settings_battery_opacity = o < 20 ? 20 : (o > 100 ? 100 : o);
         } else if (strcmp(line, "disable_sleep") == 0) {
             settings_disable_sleep = (strcmp(val, "on") == 0) ? 1 : 0;
         } else if (strcmp(line, "game_switcher") == 0) {
@@ -2007,6 +2095,9 @@ static void settings_save_file(void) {
     fprintf(f, "file_cache=%s\n", onoff_names[settings_file_cache]);
     fprintf(f, "battery_color=%s\n", onoff_names[settings_battery_color]);
     fprintf(f, "stock_battery=%s\n", onoff_names[settings_stock_battery]);
+    fprintf(f, "battery_indicator=%s\n", onoff_names[settings_battery_indicator]);
+    fprintf(f, "battery_warn=%d\n", settings_battery_warn);
+    fprintf(f, "battery_opacity=%d\n", settings_battery_opacity);
     fprintf(f, "game_switcher=%s\n", onoff_names[settings_game_switcher]);
     fprintf(f, "apps_in_settings=%s\n", onoff_names[settings_apps_in_settings]);
     fprintf(f, "rounded_screenshots=%s\n", onoff_names[settings_rounded_screenshots]);
@@ -6635,6 +6726,8 @@ static void render_settings_menu(void) {
                 snprintf(line, sizeof line, "%s: < %d px >", tr(r->label), *r->val);
             else if (r->val == &settings_rtc_bump_minutes)
                 snprintf(line, sizeof line, "%s: < %d min >", tr(r->label), *r->val);
+            else if (r->val == &settings_battery_warn && *r->val == 0)
+                snprintf(line, sizeof line, "%s: < %s >", tr(r->label), tr("value.off"));
             else
                 snprintf(line, sizeof line, "%s: < %d%% >", tr(r->label), *r->val);
             break;

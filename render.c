@@ -7,8 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "battery_charge.h"
+#include "battery_img.h"
 
 #ifndef min
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -164,6 +167,12 @@ void render_text_pillbox(uint16_t *framebuffer, int x, int y, const char *text,
                  text_color, is_bold);
 }
 
+/* PNG decoder for the indicator image set (battery_img.h). */
+static unsigned char *battery_png_decode(const char *path, int *w, int *h) {
+  int ch = 0;
+  return stbi_load(path, w, h, &ch, 4); /* force RGBA; free()able */
+}
+
 void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
                            uint16_t accent_color) {
   if (!framebuffer || pct < 0)
@@ -174,9 +183,9 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
   extern int frogui_battery_color_mode(void);
   int charging = frogui_battery_charging();
 
-  /* Same battery glyph in both modes. "Battery Colour Mode" just changes the
-   * fill colour to a level band: green 70-100, blue 30-70, red 0-30 (charging
-   * = green). Normal mode: accent fill, red under 15%. */
+  /* "Battery Colour Mode" on: the fill follows the level (green 70-100, blue
+   * 30-69, red below 30). Off: the standard green, red only when critical
+   * (<= 15%). Charging is green either way. */
   int color_mode = frogui_battery_color_mode();
 
   /* NextUI-style: rounded body + a little terminal nub, fill proportional. */
@@ -198,7 +207,35 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
               : (pct >= 30) ? 0x041F
                             : 0xF800;
   else
-    fillcol = charging ? green : ((pct <= 15) ? 0xF800 /*red*/ : accent_color);
+    fillcol = charging ? green : ((pct <= 15) ? 0xF800 /*red*/ : green);
+
+  /* Image set (PNG files in frogui/battery/): scaled to the indicator, user-adjustable
+   * opacity.  Falls back to the drawing below when the files are missing. */
+  if (!compact) {   /* the minimal style keeps its flat accent-colour look */
+    extern int frogui_battery_opacity(void);
+    int fam, segs;
+    tf_batt_pick(color_mode, charging, pct, &fam, &segs);
+    const tf_batt_img *im = tf_batt_get(battery_png_decode, fam, segs, bw + nub_w, bh);
+    if (im) {
+      tf_batt_blit565(framebuffer, SCREEN_WIDTH, SCREEN_WIDTH, SCREEN_HEIGHT, x, y, im,
+                      frogui_battery_opacity());
+      return;
+    }
+  }
+
+  /* Plugged in: the stock look - white body, green mains plug, orange bolt
+   * (shared pixel function in battery_charge.h) instead of the level fill. */
+  if (charging && !compact) {
+    int gw = bw + nub_w;
+    for (int j = 0; j < bh; j++)
+      for (int i = 0; i < gw; i++) {
+        unsigned c = tf_plug_glyph_px(i, j, gw, bh);
+        int px = x + i, py = y + j;
+        if (c && px >= 0 && px < SCREEN_WIDTH && py >= 0 && py < SCREEN_HEIGHT)
+          framebuffer[py * SCREEN_WIDTH + px] = tf_rgb565(c);
+      }
+    return;
+  }
 
   /* body outline (rounded), hollow */
   int r = UI_S(3);
@@ -217,23 +254,6 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
     fw = inner_w;
   if (fw > 0)
     render_fill_rect(framebuffer, x + pad, y + pad, fw, bh - 2 * pad, fillcol);
-
-  /* Charging bolt: a small lightning glyph centered on the body. */
-  if (charging && !compact) {
-    int cx = x + bw / 2, cy = y + bh / 2;
-    uint16_t bolt = compact ? outline : 0xFFFF;
-    int s = UI_S(1);
-    if (s < 1)
-      s = 1;
-    /* two offset triangles forming a zig-zag bolt (cheap raster) */
-    for (int i = -bh / 2 + pad; i < bh / 2 - pad; i++) {
-      int w = (i < 0) ? (bh / 2 + i) : (bh / 2 - i); /* taper */
-      int off = (i < 0) ? -s : s;
-      for (int j = -s; j <= s; j++)
-        render_fill_rect(framebuffer, cx + off + j, cy + i, 1, 1, bolt);
-      (void)w;
-    }
-  }
 }
 
 void render_battery(uint16_t *framebuffer, int pct) {
