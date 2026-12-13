@@ -323,6 +323,25 @@ void render_tabs(uint16_t *framebuffer, int active, uint16_t header_bg) {
                         COLOR_HEADER);
 }
 
+const char *(*render_legend_button_hook)(int which) = NULL;
+
+/* Swap the button name inside a localized legend string (" Y-FAV " or " [Y] ...") for `btn`. */
+static const char *legend_text(const char *s, int which, char *buf, size_t n) {
+  const char *btn = render_legend_button_hook ? render_legend_button_hook(which) : NULL;
+  if (!btn) return s;
+  if (!btn[0]) return NULL;
+  const char *a = NULL, *b = NULL;
+  const char *lb = strchr(s, '['), *rb = lb ? strchr(lb, ']') : NULL;
+  if (lb && rb) { a = lb + 1; b = rb; }
+  else {
+    a = s; while (*a == ' ') a++;
+    b = strchr(a, '-');
+  }
+  if (!b || b <= a) return s;
+  snprintf(buf, n, "%.*s%s%s", (int)(a - s), s, btn, b);
+  return buf;
+}
+
 void render_legend(uint16_t *framebuffer, int x_button_mode, int show_select,
                    int show_search) {
   if (!framebuffer)
@@ -352,42 +371,51 @@ void render_legend(uint16_t *framebuffer, int x_button_mode, int show_select,
   }
 
   if (x_button_mode != LEGEND_X_NONE) {
-    const char *xl = tr(x_button_mode == LEGEND_X_REMOVE ? "legend.unfavourite"
-                                                         : "legend.favourite");
-    int w = font_measure_text(xl, 1);
-    int x = anchor - w;
-    if (frogui_pillboxes_get())
-      render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
-                                w + UI_S(6), pill_h, UI_S(6),
-                                COLOR_LEGEND_BG, legend_alpha);
-    font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, xl,
-                   COLOR_LEGEND, 1);
-    anchor = x - spacing;
+    char xbuf[96];
+    const char *xl = legend_text(tr(x_button_mode == LEGEND_X_REMOVE ? "legend.unfavourite"
+                                                         : "legend.favourite"), 0, xbuf, sizeof xbuf);
+    if (xl) {
+      int w = font_measure_text(xl, 1);
+      int x = anchor - w;
+      if (frogui_pillboxes_get())
+        render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
+                                  w + UI_S(6), pill_h, UI_S(6),
+                                  COLOR_LEGEND_BG, legend_alpha);
+      font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, xl,
+                     COLOR_LEGEND, 1);
+      anchor = x - spacing;
+    }
   }
 
   if (show_select) {
-    const char *sl = tr("legend.options");
-    int w = font_measure_text(sl, 1);
-    int x = anchor - w;
-    if (frogui_pillboxes_get())
-      render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
-                                w + UI_S(6), pill_h, UI_S(6),
-                                COLOR_LEGEND_BG, legend_alpha);
-    font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, sl,
-                   COLOR_LEGEND, 1);
-    anchor = x - spacing;
+    char sbuf[96];
+    const char *sl = legend_text(tr("legend.options"), 2, sbuf, sizeof sbuf);
+    if (sl) {
+      int w = font_measure_text(sl, 1);
+      int x = anchor - w;
+      if (frogui_pillboxes_get())
+        render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
+                                  w + UI_S(6), pill_h, UI_S(6),
+                                  COLOR_LEGEND_BG, legend_alpha);
+      font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, sl,
+                     COLOR_LEGEND, 1);
+      anchor = x - spacing;
+    }
   }
 
   if (show_search) {
-    const char *xs = tr("legend.search");
-    int w = font_measure_text(xs, 1);
-    int x = anchor - w;
-    if (frogui_pillboxes_get())
-      render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
-                                w + UI_S(6), pill_h, UI_S(6),
-                                COLOR_LEGEND_BG, legend_alpha);
-    font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, xs,
-                   COLOR_LEGEND, 1);
+    char qbuf[96];
+    const char *xs = legend_text(tr("legend.search"), 1, qbuf, sizeof qbuf);
+    if (xs) {
+      int w = font_measure_text(xs, 1);
+      int x = anchor - w;
+      if (frogui_pillboxes_get())
+        render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
+                                  w + UI_S(6), pill_h, UI_S(6),
+                                  COLOR_LEGEND_BG, legend_alpha);
+      font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, xs,
+                     COLOR_LEGEND, 1);
+    }
   }
 
   font_set_render_scale(100);

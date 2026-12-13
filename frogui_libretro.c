@@ -1187,6 +1187,596 @@ static int frogui_stock_battery_indicator(void) { return settings_stock_battery;
 static int frogui_battery_indicator_on(void) { return settings_battery_indicator; }
 static int frogui_battery_warn_pct(void) { return settings_battery_warn; }
 int frogui_battery_opacity(void) { return settings_battery_opacity; }
+/* ---- Emulation options: ONE registry, three scopes ----------------------------------------------
+ * The same rows (emu_rows[]) are edited at three scopes, all in picoarch's own `key = value` syntax:
+ *   Global  Settings > Gameplay          /mnt/sdcard/frogui/global.cfg
+ *   System  SELECT on a folder           /mnt/sdcard/picoarch/<tag>/picoarch.cfg
+ *   Game    SELECT on a ROM              /mnt/sdcard/picoarch/<tag>/<rom name>.cfg
+ * picoarch applies them in that order when it loads a game (load_config()), so a game uses its own
+ * value, else its system's, else the global one, else its built-in default.  At System and Game
+ * scope a row is AUTO (key absent = inherit) or an explicit value.  Only managed keys are touched:
+ * every other line (key binds, core options, hand-written keys) is rewritten verbatim.  The global
+ * file is sparse too: values equal to picoarch's built-in default are not written.
+ * <tag> is the immediate parent folder name of the ROM, exactly as picoarch derives it
+ * (get_tag_name(): text inside "(...)" if present). */
+static int settings_emu_aspect = 1;      /* 0 Integer, 1 Native, 2 Fill  (cfg: 0, 1, 8) */
+static int settings_emu_sharpness = 0;   /* 0-10 hardware edge-sharpen */
+static int settings_emu_fps = 0, settings_emu_cpu = 0, settings_emu_ff = 0, settings_emu_rewind = 0;
+static int emu_aspect_foreign = -1;      /* a forced ratio (2-7) set by hand in global.cfg: kept as is */
+static bool emu_aspect_touched = false;
+#ifndef EMU_PICO_DIR
+#define EMU_PICO_DIR "/mnt/sdcard/picoarch"
+#endif
+#define GLOBAL_CFG SDCARD_BASE "/frogui/global.cfg"
+
+typedef enum { EK_ONOFF, EK_ASPECT, EK_RANGE } EmuKind;
+typedef struct {
+    const char *key;      /* picoarch config key */
+    const char *label;    /* locale key (shared with picoarch's Audio and video menu) */
+    EmuKind kind;
+    int *gval;            /* the live GLOBAL value (Settings > Gameplay) */
+    int def;              /* picoarch's built-in default, in UI units */
+    int vmax;             /* UI values are 0..vmax */
+} EmuRow;
+static const EmuRow emu_rows[] = {
+    { "aspect_ratio_mode", "pico.video.aspect_ratio",  EK_ASPECT, &settings_emu_aspect,    1, 2 },
+    { "sf3000_sharpness",  "pico.video.sharpness",     EK_RANGE,  &settings_emu_sharpness, 0, 10 },
+    { "show_fps",          "pico.video.show_fps",      EK_ONOFF,  &settings_emu_fps,       0, 1 },
+    { "show_cpu",          "pico.video.show_cpu",      EK_ONOFF,  &settings_emu_cpu,       0, 1 },
+    { "ff_enabled",        "pico.video.fast_forward",  EK_ONOFF,  &settings_emu_ff,        0, 1 },
+    { "rewind_enabled",    "pico.video.rewind",        EK_ONOFF,  &settings_emu_rewind,    0, 1 },
+};
+/* ---- In-game hotkeys (global scope), edited from Settings > Action Shortcuts ---------------------
+ * picoarch reads `hotkey_<name> = BTN+BTN` from global.cfg (then the system and game files), on the
+ * PHYSICAL buttons (raw cubevol bits, independent of keymap.txt).  Empty = built-in default. */
+#define HKN 5
+typedef struct { const char *key; const char *label; const char *def; } HkDef;
+static const HkDef hk_defs[HKN] = {
+    { "hotkey_menu",         "hotkey.menu",         "SELECT+START" },
+    { "hotkey_save_state",   "hotkey.save_state",   "SELECT+R2" },
+    { "hotkey_load_state",   "hotkey.load_state",   "SELECT+L2" },
+    { "hotkey_fast_forward", "hotkey.fast_forward", "SELECT+R1" },
+    { "hotkey_rewind",       "hotkey.rewind",       "SELECT+B" },
+};
+#define HK_BITS 17
+static const char *const hk_bit_name[HK_BITS] = {
+    "SELECT", NULL, NULL, "START", "UP", "RIGHT", "DOWN", "LEFT", "L2", "R2", "L1", "R1", "X", "A", "B", "Y", "FN" };
+static char hk_cur[HKN][32];          /* "" = default */
+
+static int hk_name_bit(const char *s, size_t n) {
+    for (int b = 0; b < HK_BITS; b++)
+        if (hk_bit_name[b] && strlen(hk_bit_name[b]) == n && strncasecmp(hk_bit_name[b], s, n) == 0) return b;
+    return -1;
+}
+/* "r2+select" -> "SELECT+R2" (bits ascending); returns false for anything that is not two different buttons */
+static bool hk_canon(const char *s, char *out, size_t n) {
+    size_t len = strcspn(s, "\r\n");
+    while (len && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    const char *plus = memchr(s, '+', len);
+    if (!plus) return false;
+    int a = hk_name_bit(s, (size_t)(plus - s)), b = hk_name_bit(plus + 1, len - (size_t)(plus - s) - 1);
+    if (a < 0 || b < 0 || a == b) return false;
+    if (a > b) { int t = a; a = b; b = t; }
+    snprintf(out, n, "%s+%s", hk_bit_name[a], hk_bit_name[b]);
+    return true;
+}
+static const char *hk_effective(int i) { return hk_cur[i][0] ? hk_cur[i] : hk_defs[i].def; }
+
+/* Physical-button chord capture shared by Settings > Action Shortcuts and the SELECT overlay's hotkey
+ * rows.  Call once per frame while capturing.  *wait is true until every button has been released
+ * (so the press that opened the capture is not read as the chord).  Returns 0 = still waiting,
+ * 1 = chord ready (in `chord`), -1 = first button released alone, -2 = timed out. */
+static int hk_cap_first = -1;                     /* first physical bit seen */
+static uint32_t hk_cap_prev = 0;
+static unsigned long long hk_cap_deadline = 0;
+static int hk_capture_step(bool *wait, char *chord, size_t n) {
+    uint32_t raw = input_get_raw_state() & 0x1FFFFu;
+    for (int b = 0; b < HK_BITS; b++) if (!hk_bit_name[b]) raw &= ~(1u << b);
+    if (*wait) {
+        if (input_get_raw_state() == 0) { *wait = false; hk_cap_prev = 0; hk_cap_first = -1; hk_cap_deadline = monotonic_ms() + 10000; }
+        return 0;
+    }
+    if ((unsigned long long)monotonic_ms() > hk_cap_deadline) { hk_cap_first = -1; return -2; }
+    uint32_t rise = raw & ~hk_cap_prev;
+    hk_cap_prev = raw;
+    if (hk_cap_first < 0 && rise) { hk_cap_first = __builtin_ctz(rise); rise &= rise - 1; }
+    int second = -1;
+    if (hk_cap_first >= 0 && rise) second = __builtin_ctz(rise);
+    if (hk_cap_first >= 0 && second >= 0 && (raw & (1u << hk_cap_first))) {
+        snprintf(chord, n, "%s+%s", hk_bit_name[hk_cap_first], hk_bit_name[second]);
+        hk_cap_first = -1;
+        return 1;
+    }
+    if (hk_cap_first >= 0 && !(raw & (1u << hk_cap_first))) { hk_cap_first = -1; return -1; }
+    return 0;
+}
+
+#define EMU_N ((int)(sizeof emu_rows / sizeof emu_rows[0]))
+#define EMU_UNSET   (-1)   /* AUTO: key absent */
+#define EMU_FOREIGN (-2)   /* a value the UI cannot show (forced aspect 2-7): kept untouched */
+typedef struct { int v[EMU_N]; int raw[EMU_N]; char hk[HKN][32]; } EmuVals;   /* v: UI value / EMU_UNSET / EMU_FOREIGN; raw: cfg number */
+
+static int emu_ui_to_cfg(const EmuRow *r, int ui) { return (r->kind == EK_ASPECT && ui == 2) ? 8 : ui; }
+/* cfg number -> UI value, or -1 if it has no UI equivalent */
+static int emu_cfg_to_ui(const EmuRow *r, int cfg) {
+    if (r->kind == EK_ASPECT) return cfg == 0 ? 0 : cfg == 1 ? 1 : cfg == 8 ? 2 : -1;
+    if (r->kind == EK_RANGE)  return cfg < 0 ? 0 : (cfg > r->vmax ? r->vmax : cfg);
+    return cfg ? 1 : 0;
+}
+
+#define EMU_FILE_MAX (128 * 1024)
+static char *emu_slurp(const char *path, size_t *len) {   /* NUL-terminated copy, NULL if missing/too big */
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    char *buf = (char *)malloc(EMU_FILE_MAX + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, EMU_FILE_MAX + 1, f);
+    fclose(f);
+    if (n > EMU_FILE_MAX) { free(buf); return NULL; }
+    buf[n] = '\0';
+    if (len) *len = n;
+    return buf;
+}
+/* Does [p,end) read "<managed key> = <value>"?  Row index or -1; *val points at the value. */
+static int emu_match_line(const char *p, const char *end, const char **val) {
+    for (int i = 0; i < EMU_N; i++) {
+        size_t kl = strlen(emu_rows[i].key);
+        if ((size_t)(end - p) >= kl + 3 && strncmp(p, emu_rows[i].key, kl) == 0 &&
+            strncmp(p + kl, " = ", 3) == 0) { *val = p + kl + 3; return i; }
+    }
+    return -1;
+}
+/* "hotkey_x = value" line -> hotkey index or -1; *val points at the value */
+static int emu_hk_match(const char *p, const char *end, const char **val) {
+    for (int i = 0; i < HKN; i++) {
+        size_t kl = strlen(hk_defs[i].key);
+        if ((size_t)(end - p) >= kl + 3 && strncmp(p, hk_defs[i].key, kl) == 0 &&
+            strncmp(p + kl, " = ", 3) == 0) { *val = p + kl + 3; return i; }
+    }
+    return -1;
+}
+static void emu_cfg_read(const char *path, EmuVals *ev) {
+    for (int i = 0; i < EMU_N; i++) { ev->v[i] = EMU_UNSET; ev->raw[i] = 0; }
+    memset(ev->hk, 0, sizeof ev->hk);
+    char *buf = emu_slurp(path, NULL);
+    if (!buf) return;
+    for (char *p = buf; *p; ) {
+        char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+        const char *val;
+        int i = emu_match_line(p, e, &val);
+        if (i >= 0) {
+            int raw = atoi(val), ui = emu_cfg_to_ui(&emu_rows[i], raw);
+            ev->raw[i] = raw;
+            ev->v[i] = ui >= 0 ? ui : EMU_FOREIGN;
+        } else if ((i = emu_hk_match(p, e, &val)) >= 0) {
+            /* a chord we understand is stored canonically; anything else ("none") is kept as written */
+            char c[32];
+            size_t vl = (size_t)(e - val);
+            while (vl && (val[vl - 1] == '\r' || val[vl - 1] == ' ' || val[vl - 1] == '\t')) vl--;
+            if (hk_canon(val, c, sizeof c)) snprintf(ev->hk[i], sizeof ev->hk[i], "%s", c);
+            else snprintf(ev->hk[i], sizeof ev->hk[i], "%.*s", (int)(vl < 31 ? vl : 31), val);
+        }
+        p = *e ? e + 1 : e;
+    }
+    free(buf);
+}
+/* Rewrite `path`: every line that is not a managed key stays; then the explicit values are appended.
+ * Writes a temp file and renames it; deletes the file when nothing is left.  0 on success. */
+static int emu_cfg_write(const char *path, const EmuVals *ev, bool drop_blank, bool manage_hk) {
+    size_t len = 0;
+    char *buf = emu_slurp(path, &len);
+    if (!buf && access(path, F_OK) == 0) return -1;     /* exists but unreadable / oversized: leave it */
+    char tmp[MAX_PATH_LEN + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *o = fopen(tmp, "w");
+    if (!o) { free(buf); return -1; }
+    int wrote = 0;
+    for (char *p = buf ? buf : (char *)""; *p; ) {
+        char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+        const char *val;
+        int blank = (e == p) || (e == p + 1 && *p == '\r');
+        if (emu_match_line(p, e, &val) < 0 && !(manage_hk && emu_hk_match(p, e, &val) >= 0) && !(drop_blank && blank)) {
+            fwrite(p, 1, (size_t)(e - p), o); fputc('\n', o); wrote++;
+        }
+        p = *e ? e + 1 : e;
+    }
+    for (int i = 0; i < EMU_N; i++) {
+        int v = ev->v[i];
+        if (v == EMU_UNSET) continue;
+        fprintf(o, "%s = %d\n", emu_rows[i].key, v == EMU_FOREIGN ? ev->raw[i] : emu_ui_to_cfg(&emu_rows[i], v));
+        wrote++;
+    }
+    if (manage_hk)
+        for (int i = 0; i < HKN; i++)
+            if (ev->hk[i][0]) { fprintf(o, "%s = %s\n", hk_defs[i].key, ev->hk[i]); wrote++; }
+    fflush(o); fsync(fileno(o)); fclose(o);
+    free(buf);
+    if (wrote) return rename(tmp, path) == 0 ? 0 : -1;
+    unlink(tmp); unlink(path);
+    return 0;
+}
+
+/* ---- Global scope ---- */
+static void global_cfg_load(void) {
+    EmuVals ev;
+    emu_cfg_read(GLOBAL_CFG, &ev);
+    for (int i = 0; i < EMU_N; i++) {
+        const EmuRow *r = &emu_rows[i];
+        if (ev.v[i] == EMU_UNSET) *r->gval = r->def;
+        else if (ev.v[i] == EMU_FOREIGN) { emu_aspect_foreign = ev.raw[i]; *r->gval = r->def; }
+        else *r->gval = ev.v[i];
+    }
+}
+static void global_cfg_save(void) {
+    EmuVals ev;
+    for (int i = 0; i < EMU_N; i++) {
+        const EmuRow *r = &emu_rows[i];
+        ev.raw[i] = 0;
+        ev.v[i] = (*r->gval == r->def) ? EMU_UNSET : *r->gval;
+        if (r->kind == EK_ASPECT && emu_aspect_foreign >= 0 && !emu_aspect_touched) {
+            ev.v[i] = EMU_FOREIGN; ev.raw[i] = emu_aspect_foreign;
+        }
+    }
+    memset(ev.hk, 0, sizeof ev.hk);
+    emu_cfg_write(GLOBAL_CFG, &ev, true, false);
+}
+
+/* ---- System / Game scope (the SELECT overlay's Options section) ---- */
+typedef struct {
+    bool supported, is_game, dirty;
+    char path[MAX_PATH_LEN];       /* file this scope edits */
+    EmuVals own;                   /* its values */
+    EmuVals sys;                   /* game scope: the system file's values (for the inherited column) */
+} EmuScope;
+static EmuScope emu_scope;
+static bool emu_opt_open = false;
+static void mkdir_p(const char *path);
+
+static void emu_tag_from_dir(const char *dir, char *out, size_t n) {   /* same rule as picoarch get_tag_name() */
+    snprintf(out, n, "%s", dir);
+    char *paren = strchr(out, '(');
+    if (paren) {
+        char *close = strchr(paren + 1, ')');
+        if (close) { *close = '\0'; memmove(out, paren + 1, strlen(paren + 1) + 1); }
+    }
+}
+/* dirname = the folder (system scope) or the ROM's parent folder (game scope); rom_name = file name */
+static void emu_scope_open(bool is_game, const char *dirname, const char *rom_name) {
+    memset(&emu_scope, 0, sizeof emu_scope);
+    char tag[128];
+    emu_tag_from_dir(dirname ? dirname : "", tag, sizeof tag);
+    if (!tag[0] || strchr(tag, '/') || !strcmp(tag, "j2me")) return;       /* picoarch keeps j2me elsewhere */
+    size_t rl = rom_name ? strlen(rom_name) : 0;
+    if (is_game && rl > 4 && !strcasecmp(rom_name + rl - 4, ".m3u")) return; /* name differs for playlists */
+    char sys_path[MAX_PATH_LEN];
+    snprintf(sys_path, sizeof sys_path, EMU_PICO_DIR "/%s/picoarch.cfg", tag);
+    if (!is_game) {
+        snprintf(emu_scope.path, sizeof emu_scope.path, "%s", sys_path);
+    } else {
+        char base[200];
+        snprintf(base, sizeof base, "%s", rom_name ? rom_name : "");
+        char *dot = strrchr(base, '.');
+        if (dot) *dot = '\0';
+        snprintf(emu_scope.path, sizeof emu_scope.path, EMU_PICO_DIR "/%s/%s.cfg", tag, base);
+    }
+    emu_cfg_read(emu_scope.path, &emu_scope.own);
+    if (is_game) emu_cfg_read(sys_path, &emu_scope.sys);
+    else for (int i = 0; i < EMU_N; i++) emu_scope.sys.v[i] = EMU_UNSET;
+    emu_scope.is_game = is_game;
+    emu_scope.supported = true;
+}
+static void emu_scope_flush(void) {
+    if (!emu_scope.supported || !emu_scope.dirty) return;
+    char dir[MAX_PATH_LEN];
+    snprintf(dir, sizeof dir, "%s", emu_scope.path);
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = '\0'; mkdir_p(dir); }
+    ui_toast_show(emu_cfg_write(emu_scope.path, &emu_scope.own, false, true) == 0 ? "Options saved" : "Could not save options");
+    emu_scope.dirty = false;
+    sync();
+}
+/* AUTO -> 0 -> 1 -> ... -> vmax -> AUTO */
+static void emu_scope_cycle(int row, int delta) {
+    const EmuRow *r = &emu_rows[row];
+    int cur = emu_scope.own.v[row];
+    if (cur == EMU_FOREIGN) cur = EMU_UNSET;
+    int n = r->vmax + 2;                                  /* AUTO + values */
+    int s = ((cur + 1) + delta + n) % n;
+    emu_scope.own.v[row] = s - 1;
+    emu_scope.dirty = true;
+}
+static void emu_scope_reset(void) {
+    for (int i = 0; i < EMU_N; i++) emu_scope.own.v[i] = EMU_UNSET;
+    memset(emu_scope.own.hk, 0, sizeof emu_scope.own.hk);
+    emu_scope.dirty = true;
+}
+static void emu_value_text(const EmuRow *r, int ui, int raw, char *out, size_t n) {
+    static const char *const aspect_names[] = { "Integer", "Native", "Fill" };
+    if (ui == EMU_FOREIGN) snprintf(out, n, "#%d", raw);
+    else if (r->kind == EK_ASPECT) snprintf(out, n, "%s", aspect_names[ui >= 0 && ui <= 2 ? ui : 1]);
+    else if (r->kind == EK_RANGE) snprintf(out, n, "%d", ui);
+    else snprintf(out, n, "%s", tr(ui ? "value.on" : "value.off"));
+}
+/* The value this row would take if left on AUTO at the current scope. */
+static void emu_inherited_text(int row, char *out, size_t n) {
+    const EmuRow *r = &emu_rows[row];
+    if (emu_scope.is_game && emu_scope.sys.v[row] != EMU_UNSET)
+        emu_value_text(r, emu_scope.sys.v[row], emu_scope.sys.raw[row], out, n);
+    else
+        emu_value_text(r, *r->gval, 0, out, n);
+}
+/* "   Label: < value >"; *explicit tells the renderer to use the accent colour */
+static void emu_opt_line(int row, char *line, size_t n, bool *is_explicit) {
+    const EmuRow *r = &emu_rows[row];
+    char val[48], inh[48];
+    int v = emu_scope.own.v[row];
+    *is_explicit = (v != EMU_UNSET);
+    if (v == EMU_UNSET) {
+        emu_inherited_text(row, inh, sizeof inh);
+        snprintf(line, n, "   %s: < %s (%s) >", tr(r->label), tr("value.auto"), inh);
+    } else {
+        emu_value_text(r, v, emu_scope.own.raw[row], val, sizeof val);
+        snprintf(line, n, "   %s: < %s >", tr(r->label), val);
+    }
+}
+
+/* ---- In-game hotkey rows of the SELECT overlay (system / game scope) ----
+ * Same keys as global.cfg (`hotkey_save_state = SELECT+Y`); a row on AUTO has no line in this file. */
+static const char *emu_hk_inherited(int k) {
+    if (emu_scope.is_game && emu_scope.sys.hk[k][0]) return emu_scope.sys.hk[k];
+    return hk_effective(k);
+}
+static const char *emu_hk_effective(int k) {
+    return emu_scope.own.hk[k][0] ? emu_scope.own.hk[k] : emu_hk_inherited(k);
+}
+/* Give hotkey k the chord `chord` at this scope; another hotkey that has that chord here swaps to
+ * k's previous one.  Returns the swapped index or -1. */
+static int emu_hk_assign(int k, const char *chord) {
+    char c[32];
+    if (!hk_canon(chord, c, sizeof c)) return -2;
+    int other = -1;
+    for (int o = 0; o < HKN; o++) if (o != k && !strcmp(emu_hk_effective(o), c)) { other = o; break; }
+    if (other >= 0) {
+        char old[32]; snprintf(old, sizeof old, "%s", emu_hk_effective(k));
+        /* stays inherited when the old chord is what it would get anyway */
+        snprintf(emu_scope.own.hk[other], sizeof emu_scope.own.hk[other], "%s",
+                 strcmp(old, emu_hk_inherited(other)) ? old : "");
+    }
+    snprintf(emu_scope.own.hk[k], sizeof emu_scope.own.hk[k], "%s", c);
+    emu_scope.dirty = true;
+    return other;
+}
+static void emu_hk_line(int k, char *line, size_t n, bool *is_explicit) {
+    const char *own = emu_scope.own.hk[k];
+    *is_explicit = own[0] != 0;
+    if (own[0]) snprintf(line, n, "   %s: < %s >", tr(hk_defs[k].label), own);
+    else snprintf(line, n, "   %s: < %s (%s) >", tr(hk_defs[k].label), tr("value.auto"), emu_hk_inherited(k));
+}
+static int emu_hk_cap = -1;          /* hotkey being captured in the overlay, or -1 */
+static bool emu_hk_cap_wait = false;
+
+static void hotkeys_load(void) {
+    memset(hk_cur, 0, sizeof hk_cur);
+    char *buf = emu_slurp(GLOBAL_CFG, NULL);
+    if (!buf) return;
+    for (char *p = buf; *p; ) {
+        char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+        for (int i = 0; i < HKN; i++) {
+            size_t kl = strlen(hk_defs[i].key);
+            char c[32];
+            if ((size_t)(e - p) >= kl + 3 && strncmp(p, hk_defs[i].key, kl) == 0 && strncmp(p + kl, " = ", 3) == 0 &&
+                hk_canon(p + kl + 3, c, sizeof c) && strcmp(c, hk_defs[i].def) != 0)
+                snprintf(hk_cur[i], sizeof hk_cur[i], "%s", c);
+        }
+        p = *e ? e + 1 : e;
+    }
+    free(buf);
+}
+/* Rewrite global.cfg: every line that is not one of our hotkey keys stays verbatim; customised
+ * hotkeys are appended.  Same temp-file + rename + delete-when-empty rules as the other writer. */
+static int hotkeys_save(void) {
+    size_t len = 0;
+    char *buf = emu_slurp(GLOBAL_CFG, &len);
+    if (!buf && access(GLOBAL_CFG, F_OK) == 0) return -1;
+    char tmp[MAX_PATH_LEN + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", GLOBAL_CFG);
+    FILE *o = fopen(tmp, "w");
+    if (!o) { free(buf); return -1; }
+    int wrote = 0;
+    for (char *p = buf ? buf : (char *)""; *p; ) {
+        char *e = strchr(p, '\n'); if (!e) e = p + strlen(p);
+        bool ours = false;
+        for (int i = 0; i < HKN; i++) {
+            size_t kl = strlen(hk_defs[i].key);
+            if ((size_t)(e - p) >= kl + 3 && strncmp(p, hk_defs[i].key, kl) == 0 && strncmp(p + kl, " = ", 3) == 0) ours = true;
+        }
+        if (!ours) { fwrite(p, 1, (size_t)(e - p), o); fputc('\n', o); wrote++; }
+        p = *e ? e + 1 : e;
+    }
+    for (int i = 0; i < HKN; i++)
+        if (hk_cur[i][0]) { fprintf(o, "%s = %s\n", hk_defs[i].key, hk_cur[i]); wrote++; }
+    fflush(o); fsync(fileno(o)); fclose(o);
+    free(buf);
+    if (wrote) return rename(tmp, GLOBAL_CFG) == 0 ? 0 : -1;
+    unlink(tmp); unlink(GLOBAL_CFG);
+    return 0;
+}
+/* Give hotkey i the chord `chord` ("SELECT+B" form).  An identical chord on another hotkey swaps.
+ * Returns the swapped index, -1 for none, -2 if invalid. */
+static int hotkeys_assign(int i, const char *chord) {
+    char c[32];
+    if (!hk_canon(chord, c, sizeof c)) return -2;
+    if (!strcmp(hk_effective(i), c)) return -1;
+    int other = -1;
+    for (int o = 0; o < HKN; o++) if (o != i && !strcmp(hk_effective(o), c)) { other = o; break; }
+    if (other >= 0) {
+        char old[32]; snprintf(old, sizeof old, "%s", hk_effective(i));
+        snprintf(hk_cur[other], sizeof hk_cur[other], "%s", strcmp(old, hk_defs[other].def) ? old : "");
+    }
+    snprintf(hk_cur[i], sizeof hk_cur[i], "%s", strcmp(c, hk_defs[i].def) ? c : "");
+    return other;
+}
+static void hotkeys_reset_all(void) { memset(hk_cur, 0, sizeof hk_cur); }
+
+/* ---- Action shortcuts (Settings > Action Shortcuts) -----------------------------------------------
+ * A second mapping layer ABOVE the hardware keymap:  physical --keymap.txt--> logical button
+ * --actions.txt--> action.  Every action has a built-in default; /mnt/sdcard/frogui/actions.txt holds
+ * only overrides (`action = BUTTON`, `BUTTON+BUTTON` for a chord, or `none`).  No file or an absent
+ * line = the default, so deleting the file restores everything.
+ * Rules that make the defaults behave exactly as before: a single button that is also part of some
+ * chord (SELECT and L1 by default) acts on RELEASE, unless a chord used it while held; every other
+ * single button acts on press.  A, B and the D-pad are locked: nobody can strand themselves. */
+typedef enum { ACT_TAB_PREV, ACT_TAB_NEXT, ACT_SEARCH, ACT_FAVOURITE, ACT_ITEM_OPTIONS, ACT_SCREENSHOT, ACT_N } ActionId;
+typedef struct { int mod; int btn; } ActBind;     /* mod: -1 = none (single button); btn: -1 = unbound */
+typedef struct { const char *key; const char *label; ActBind def; } ActDef;
+static const ActDef act_defs[ACT_N] = {
+    { "tab_prev",     "action.tab_prev",    { -1, FROG_BTN_L1 } },
+    { "tab_next",     "action.tab_next",    { -1, FROG_BTN_R1 } },
+    { "search",       "action.search",      { -1, FROG_BTN_X } },
+    { "favourite",    "action.favourite",   { -1, FROG_BTN_Y } },
+    { "item_options", "action.item_options",{ -1, FROG_BTN_SELECT } },
+    { "screenshot",   "action.screenshot",  { FROG_BTN_SELECT, FROG_BTN_L1 } },
+};
+#define ACTIONS_FILE SDCARD_BASE "/frogui/actions.txt"
+static ActBind act_cur[ACT_N];
+static bool act_fired[ACT_N];          /* this frame */
+
+static bool act_locked(int b) {
+    return b == FROG_BTN_UP || b == FROG_BTN_DOWN || b == FROG_BTN_LEFT || b == FROG_BTN_RIGHT ||
+           b == FROG_BTN_A || b == FROG_BTN_B;
+}
+static bool act_bindable(int b) {
+    if (b < 0 || b >= FROG_BTN_COUNT || act_locked(b)) return false;
+    return b != FROG_BTN_FN || input_fn_available();
+}
+static bool act_same(ActBind a, ActBind b) { return a.mod == b.mod && a.btn == b.btn; }
+static bool act_valid(ActBind b) {
+    if (b.btn < 0) return b.mod < 0;                 /* "none" */
+    return act_bindable(b.btn) && (b.mod < 0 || (act_bindable(b.mod) && b.mod != b.btn));
+}
+static int act_find_button(const char *s, size_t n) {
+    for (int i = 0; i < FROG_BTN_COUNT; i++) {
+        const char *nm = input_btn_name((FrogButton)i);
+        if (strlen(nm) == n && strncasecmp(nm, s, n) == 0) return i;
+    }
+    return -1;
+}
+static bool act_parse_bind(const char *v, ActBind *out) {
+    while (*v == ' ' || *v == '\t') v++;
+    size_t n = strcspn(v, "\r\n");
+    while (n && (v[n - 1] == ' ' || v[n - 1] == '\t')) n--;
+    if (n == 4 && strncasecmp(v, "none", 4) == 0) { out->mod = -1; out->btn = -1; return true; }
+    const char *plus = memchr(v, '+', n);
+    ActBind b;
+    if (plus) { b.mod = act_find_button(v, (size_t)(plus - v)); b.btn = act_find_button(plus + 1, n - (size_t)(plus - v) - 1); }
+    else      { b.mod = -1; b.btn = act_find_button(v, n); }
+    if (b.btn < 0 || (plus && b.mod < 0) || !act_valid(b)) return false;
+    *out = b;
+    return true;
+}
+static void actions_reset_all(void) { for (int i = 0; i < ACT_N; i++) act_cur[i] = act_defs[i].def; }
+static void actions_load(void) {
+    actions_reset_all();
+    FILE *f = fopen(ACTIONS_FILE, "r");
+    if (!f) return;
+    char line[160];
+    while (fgets(line, sizeof line, f)) {
+        char *key = line;
+        while (*key == ' ' || *key == '\t') key++;
+        char *eq = strchr(key, '=');
+        if (!eq) continue;
+        size_t kl = (size_t)(eq - key);
+        while (kl && (key[kl - 1] == ' ' || key[kl - 1] == '\t')) kl--;
+        for (int i = 0; i < ACT_N; i++) {
+            ActBind b;
+            if (strlen(act_defs[i].key) == kl && strncmp(key, act_defs[i].key, kl) == 0 &&
+                act_parse_bind(eq + 1, &b)) act_cur[i] = b;
+        }
+    }
+    fclose(f);
+}
+static void act_bind_text(ActBind b, char *out, size_t n) {
+    if (b.btn < 0) snprintf(out, n, "%s", tr("actions.none"));
+    else if (b.mod >= 0) snprintf(out, n, "%s+%s", input_btn_name((FrogButton)b.mod), input_btn_name((FrogButton)b.btn));
+    else snprintf(out, n, "%s", input_btn_name((FrogButton)b.btn));
+}
+static int actions_save(void) {
+    int any = 0;
+    for (int i = 0; i < ACT_N; i++) if (!act_same(act_cur[i], act_defs[i].def)) any = 1;
+    if (!any) { unlink(ACTIONS_FILE); return 0; }
+    char tmp[MAX_PATH_LEN + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", ACTIONS_FILE);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    for (int i = 0; i < ACT_N; i++) {
+        if (act_same(act_cur[i], act_defs[i].def)) continue;
+        char t[48];
+        if (act_cur[i].btn < 0) snprintf(t, sizeof t, "none");
+        else if (act_cur[i].mod >= 0) snprintf(t, sizeof t, "%s+%s", input_btn_name((FrogButton)act_cur[i].mod), input_btn_name((FrogButton)act_cur[i].btn));
+        else snprintf(t, sizeof t, "%s", input_btn_name((FrogButton)act_cur[i].btn));
+        fprintf(f, "%s = %s\n", act_defs[i].key, t);
+    }
+    fflush(f); fsync(fileno(f)); fclose(f);
+    return rename(tmp, ACTIONS_FILE) == 0 ? 0 : -1;
+}
+/* Give action `a` the binding `nb`.  If another action already has exactly that binding the two
+ * swap; returns that action's index (or -1).  Invalid bindings are refused (returns -2). */
+static int actions_assign(int a, ActBind nb) {
+    if (!act_valid(nb)) return -2;
+    if (act_same(act_cur[a], nb)) return -1;
+    int other = -1;
+    if (nb.btn >= 0)
+        for (int o = 0; o < ACT_N; o++)
+            if (o != a && act_same(act_cur[o], nb)) { other = o; break; }
+    if (other >= 0) act_cur[other] = act_cur[a];
+    act_cur[a] = nb;
+    return other;
+}
+/* Once per frame, after input_update().  Fills act_fired[]; returns true while a chord is held
+ * (the caller swallows the rest of the frame's input, as the old SELECT+L1 handling did). */
+static bool actions_update(void) {
+    static bool pend[FROG_BTN_COUNT];
+    static bool chord_down[ACT_N];
+    bool member[FROG_BTN_COUNT] = { false };
+    bool swallow = false;
+    memset(act_fired, 0, sizeof act_fired);
+    for (int a = 0; a < ACT_N; a++)
+        if (act_cur[a].btn >= 0 && act_cur[a].mod >= 0) { member[act_cur[a].mod] = member[act_cur[a].btn] = true; }
+    for (int a = 0; a < ACT_N; a++) {
+        if (act_cur[a].btn < 0 || act_cur[a].mod < 0) continue;
+        bool down = input_is_pressed((FrogButton)act_cur[a].mod) && input_is_pressed((FrogButton)act_cur[a].btn);
+        if (down) {
+            if (!chord_down[a]) act_fired[a] = true;
+            chord_down[a] = true;
+            swallow = true;
+            pend[act_cur[a].mod] = pend[act_cur[a].btn] = false;
+        } else chord_down[a] = false;
+    }
+    if (swallow) return true;
+    for (int a = 0; a < ACT_N; a++) {
+        int b = act_cur[a].btn;
+        if (b < 0 || act_cur[a].mod >= 0) continue;
+        if (!member[b]) { if (input_was_pressed((FrogButton)b)) act_fired[a] = true; continue; }
+        if (input_was_pressed((FrogButton)b)) pend[b] = true;
+        if (pend[b] && !input_is_pressed((FrogButton)b)) { pend[b] = false; act_fired[a] = true; }
+    }
+    return false;
+}
+
+
+
+/* Legend pills show the button that is really bound (see render_legend). */
+static char act_legend_buf[3][24];
+static const char *frogui_legend_button(int which) {
+    static const int map[3] = { ACT_FAVOURITE, ACT_SEARCH, ACT_ITEM_OPTIONS };
+    int a = map[which < 0 || which > 2 ? 0 : which];
+    if (act_same(act_cur[a], act_defs[a].def)) return NULL;
+    if (act_cur[a].btn < 0) return "";
+    act_bind_text(act_cur[a], act_legend_buf[which], sizeof act_legend_buf[which]);
+    return act_legend_buf[which];
+}
+
 static int settings_load_recents = 0;   /* start FrogUI in the recents view: 0=off, 1=on */
 enum { RTC_YEAR, RTC_MONTH, RTC_DAY, RTC_HOUR, RTC_MINUTE, RTC_FIELD_COUNT };
 static bool settings_rtc_edit_active = false;
@@ -1251,7 +1841,7 @@ static const char *settings_layout_keys[] = {"sections", "folder"};
  * and FONT are special (dynamic option lists); ACTION opens the remap wizard. */
 typedef enum { RT_HEADER, RT_INFO, RT_TOGGLE, RT_RANGE, RT_UI_THEME, RT_SETTINGS_LAYOUT, RT_FONT, RT_WALLPAPER,
                RT_WALLFIT, RT_THEME_PACK, RT_ICON_PACK, RT_ROM_SOURCE, RT_OTG_STATUS,
-               RT_CACHE_REBUILD, RT_ACTION, RT_OPEN_APPS, RT_LANGUAGE, RT_RTC_TIME, RT_RTC_SYNC } SRowType;
+               RT_CACHE_REBUILD, RT_ACTION, RT_OPEN_APPS, RT_LANGUAGE, RT_RTC_TIME, RT_RTC_SYNC, RT_CHOICE, RT_CONTROLS } SRowType;
 typedef struct {
     SRowType type;
     const char *label;
@@ -1263,9 +1853,9 @@ static const SRow settings_rows[] = {
     { RT_HEADER, "settings.appearance" }, { RT_UI_THEME, "UI theme" }, { RT_THEME_PACK, "settings.background_theme_pack" }, { RT_SETTINGS_LAYOUT, "Settings style" }, { RT_TOGGLE, "Decorative pills", &settings_pillboxes }, { RT_ICON_PACK, "settings.icon_pack" }, { RT_TOGGLE, "settings.center_text", &settings_center_text }, { RT_TOGGLE, "settings.friendly_system_names", &settings_friendly_names }, { RT_FONT, "settings.font" }, { RT_RANGE, "settings.font_size", &settings_font_size, 18, 26, 1 }, { RT_TOGGLE, "settings.battery_indicator", &settings_battery_indicator }, { RT_RANGE, "settings.low_battery_warning", &settings_battery_warn, 0, 50, 5 }, { RT_RANGE, "settings.battery_opacity", &settings_battery_opacity, 20, 100, 5 }, { RT_TOGGLE, "settings.battery_colour_mode", &settings_battery_color }, { RT_TOGGLE, "settings.stock_battery_indicator", &settings_stock_battery }, { RT_TOGGLE, "settings.background_images", &settings_backgrounds }, { RT_RANGE, "settings.background_dim", &settings_background_dim, 0, 100, 5 }, { RT_WALLPAPER, "settings.wallpaper" }, { RT_WALLFIT, "settings.background_image_fit" },
     { RT_HEADER, "settings.general" }, { RT_LANGUAGE, "settings.language", &settings_language }, { RT_RANGE, "settings.brightness", &settings_brightness, 0, 100, SETTINGS_BRIGHTNESS_STEP }, { RT_TOGGLE, "settings.animations", &settings_anim }, { RT_TOGGLE, "settings.menu_sounds", &settings_menu_sounds }, { RT_TOGGLE, "settings.hide_extensions", &settings_hide_extensions }, { RT_TOGGLE, "settings.hide_empty_folders", &settings_hide_empty },
     { RT_HEADER, "settings.library" }, { RT_TOGGLE, "Apps in Settings", &settings_apps_in_settings }, { RT_OPEN_APPS, "Open Apps" }, { RT_ROM_SOURCE, "settings.rom_source" }, { RT_OTG_STATUS, "settings.otg_storage" }, { RT_TOGGLE, "settings.game_switcher", &settings_game_switcher }, { RT_TOGGLE, "Rounded recents screenshots", &settings_rounded_screenshots }, { RT_TOGGLE, "settings.start_in_recents", &settings_load_recents },
-    { RT_HEADER, "settings.gameplay" }, { RT_TOGGLE, "settings.quick_resume", &settings_quick_resume }, { RT_TOGGLE, "settings.autosave_autoload", &settings_autosave_autoload }, { RT_TOGGLE, "settings.custom_aspect_ratios", &settings_custom_aspect_ratios },
+    { RT_HEADER, "settings.gameplay" }, { RT_TOGGLE, "settings.quick_resume", &settings_quick_resume }, { RT_TOGGLE, "settings.autosave_autoload", &settings_autosave_autoload }, { RT_TOGGLE, "settings.custom_aspect_ratios", &settings_custom_aspect_ratios }, { RT_CHOICE, "pico.video.aspect_ratio", &settings_emu_aspect, 0, 2, 1 }, { RT_RANGE, "pico.video.sharpness", &settings_emu_sharpness, 0, 10, 1 }, { RT_TOGGLE, "pico.video.show_fps", &settings_emu_fps }, { RT_TOGGLE, "pico.video.show_cpu", &settings_emu_cpu }, { RT_TOGGLE, "pico.video.fast_forward", &settings_emu_ff }, { RT_TOGGLE, "pico.video.rewind", &settings_emu_rewind },
     { RT_HEADER, "settings.rtc_emulation" }, { RT_RTC_TIME, "settings.rtc_time" }, { RT_RTC_SYNC, "settings.rtc_sync_usb" }, { RT_RANGE, "settings.rtc_bump", &settings_rtc_bump_minutes, 0, 1440, 5 },
-    { RT_HEADER, "settings.system" }, { RT_RANGE, "settings.volume", &settings_volume, 0, 100, 5 }, { RT_TOGGLE, "settings.file_cache", &settings_file_cache }, { RT_CACHE_REBUILD, "settings.rebuild_file_cache" }, { RT_TOGGLE, "settings.disable_sleep", &settings_disable_sleep }, { RT_ACTION, "settings.button_mapping" }, { RT_INFO, "settings.version" },
+    { RT_HEADER, "settings.system" }, { RT_RANGE, "settings.volume", &settings_volume, 0, 100, 5 }, { RT_TOGGLE, "settings.file_cache", &settings_file_cache }, { RT_CACHE_REBUILD, "settings.rebuild_file_cache" }, { RT_TOGGLE, "settings.disable_sleep", &settings_disable_sleep }, { RT_ACTION, "settings.button_mapping" }, { RT_CONTROLS, "settings.action_shortcuts" }, { RT_INFO, "settings.version" },
 };
 #define SETTINGS_ROW_N ((int)(sizeof(settings_rows) / sizeof(settings_rows[0])))
 static bool otg_roms_available(void);
@@ -1603,6 +2193,8 @@ static const char *treefrogui_version(void) {
 }
 
 static bool remap_wizard_active = false;
+static bool actions_screen_active = false;   /* Settings > Action Shortcuts */
+static void actions_screen_open(void);
 static int  remap_step = 0;
 static uint32_t remap_prev_raw = 0;
 
@@ -1761,6 +2353,10 @@ static void settings_load_file(void) {
     settings_override_meta_loaded = 0;
     settings_overrides.mask = 0;
     int settings_profile_version = 0;
+    actions_load();
+    hotkeys_load();
+    render_legend_button_hook = frogui_legend_button;
+    global_cfg_load();     /* emulation defaults live in global.cfg, independent of settings.txt */
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f) {
         settings_apply_style_defaults();
@@ -2131,6 +2727,7 @@ static void settings_save_file(void) {
     fflush(f);
     fsync(fileno(f));
     fclose(f);
+    global_cfg_save();
     cube_pmem_backlight_sync(settings_brightness);
     settings_write_volume();
     sync();  /* SD-card flush */
@@ -4118,7 +4715,11 @@ enum {
     PR_EXT_HDR,    /* ">> EXTENSIONS [-]" section header (filter folders only) */
     PR_EXT_TOGGLE, /* "Filter files: ON/OFF" */
     PR_EXT_BOX,    /* "[x] .cue" */
-    PR_EXT_ADD     /* "Add extension..." (opens the on-screen keyboard) */
+    PR_EXT_ADD,    /* "Add extension..." (opens the on-screen keyboard) */
+    PR_OPT_HDR,    /* ">> Options [-]" header: emulation options of this system/game */
+    PR_OPT,        /* one emulation option (ext = index into emu_rows[]) */
+    PR_HK,         /* one in-game hotkey (ext = index into hk_defs[]) */
+    PR_OPT_RESET   /* "Reset all to inherit" */
 };
 typedef struct { int type; int core; int ext; } PickerRow;
 static PickerRow picker_rows_buf[256];
@@ -4126,6 +4727,18 @@ static int picker_rows_n = 0;
 
 static void picker_rows_build(void) {
     int n = 0;
+    if (emu_scope.supported) {
+        picker_rows_buf[n].type = PR_OPT_HDR; picker_rows_buf[n].core = -1; picker_rows_buf[n].ext = -1; n++;
+        if (emu_opt_open) {
+            for (int i = 0; i < EMU_N; i++) {
+                picker_rows_buf[n].type = PR_OPT; picker_rows_buf[n].core = -1; picker_rows_buf[n].ext = i; n++;
+            }
+            for (int k = 0; k < HKN; k++) {
+                picker_rows_buf[n].type = PR_HK; picker_rows_buf[n].core = -1; picker_rows_buf[n].ext = k; n++;
+            }
+            picker_rows_buf[n].type = PR_OPT_RESET; picker_rows_buf[n].core = -1; picker_rows_buf[n].ext = -1; n++;
+        }
+    }
     picker_rows_buf[n].type = PR_CORE_HDR; picker_rows_buf[n].core = -1; picker_rows_buf[n].ext = -1; n++;
     if (extf_cores_open)
         for (int i = 0; i < core_choice_count; i++) {
@@ -4164,7 +4777,26 @@ static void picker_cursor_to(int type) {
         if (picker_rows_buf[i].type == type) { core_picker_idx = i; break; }
 }
 
+static bool picker_is_hdr(int t) { return t == PR_CORE_HDR || t == PR_EXT_HDR || t == PR_OPT_HDR; }
+static void picker_hdr_set(int t, int mode) {   /* mode: 0 close, 1 open, 2 flip */
+    bool *flag = t == PR_CORE_HDR ? &extf_cores_open : t == PR_EXT_HDR ? &extf_exts_open : &emu_opt_open;
+    *flag = mode == 2 ? !*flag : mode == 1;
+}
 static void handle_core_picker(void) {
+    if (emu_hk_cap >= 0) {           /* capturing a hotkey chord: B and the d-pad are part of the chord */
+        char chord[40], msg[96];
+        int r = hk_capture_step(&emu_hk_cap_wait, chord, sizeof chord);
+        if (r == 0) return;
+        int k = emu_hk_cap;
+        emu_hk_cap = -1;
+        if (r == -1) { ui_toast_show(tr("actions.need_chord")); return; }
+        if (r == -2) return;
+        int sw = emu_hk_assign(k, chord);
+        if (sw >= 0) snprintf(msg, sizeof msg, "%s: %s", tr("action.swapped"), tr(hk_defs[sw].label));
+        else snprintf(msg, sizeof msg, "%s", tr("action.saved"));
+        ui_toast_show(msg);
+        return;
+    }
     picker_rows_build();
     int total = picker_rows_n;
     if (input_repeat(FROG_BTN_UP)) {
@@ -4175,12 +4807,16 @@ static void handle_core_picker(void) {
     }
     if (input_was_pressed(FROG_BTN_LEFT)) {
         int t = picker_rows_buf[core_picker_idx].type;
-        if (t == PR_CORE_HDR || t == PR_EXT_HDR) {
-            if (t == PR_CORE_HDR) extf_cores_open = !extf_cores_open;
-            else                 extf_exts_open  = !extf_exts_open;
+        if (picker_is_hdr(t)) {
+            picker_hdr_set(t, 2);
             picker_rows_build();
             total = picker_rows_n;
             picker_cursor_to(t);   /* stay on the header we just flipped */
+        } else if (t == PR_OPT) {
+            emu_scope_cycle(picker_rows_buf[core_picker_idx].ext, -1);
+        } else if (t == PR_HK) {
+            emu_scope.own.hk[picker_rows_buf[core_picker_idx].ext][0] = '\0';   /* back to AUTO */
+            emu_scope.dirty = true;
         } else {
             core_picker_idx -= PICKER_ROWS;
             if (core_picker_idx < 0) core_picker_idx = 0;
@@ -4188,11 +4824,15 @@ static void handle_core_picker(void) {
     }
     if (input_was_pressed(FROG_BTN_RIGHT)) {
         int t = picker_rows_buf[core_picker_idx].type;
-        if (t == PR_CORE_HDR || t == PR_EXT_HDR) {
-            if (t == PR_CORE_HDR) extf_cores_open = true;
-            else                 extf_exts_open  = true;
+        if (picker_is_hdr(t)) {
+            picker_hdr_set(t, 1);
             picker_rows_build();
             total = picker_rows_n;
+        } else if (t == PR_OPT) {
+            emu_scope_cycle(picker_rows_buf[core_picker_idx].ext, +1);
+        } else if (t == PR_HK) {
+            emu_scope.own.hk[picker_rows_buf[core_picker_idx].ext][0] = '\0';   /* back to AUTO */
+            emu_scope.dirty = true;
         } else {
             core_picker_idx += PICKER_ROWS;
             if (core_picker_idx >= total) core_picker_idx = total - 1;
@@ -4204,13 +4844,20 @@ static void handle_core_picker(void) {
         core_picker_scroll = core_picker_idx - PICKER_ROWS + 1;
     if (input_was_pressed(FROG_BTN_A)) {
         int t = picker_rows_buf[core_picker_idx].type;
-        if (t == PR_CORE_HDR || t == PR_EXT_HDR) {
+        if (picker_is_hdr(t)) {
             /* A on a header flips its section (same as LEFT). */
-            if (t == PR_CORE_HDR) extf_cores_open = !extf_cores_open;
-            else                 extf_exts_open  = !extf_exts_open;
+            picker_hdr_set(t, 2);
             picker_rows_build();
             total = picker_rows_n;
             picker_cursor_to(t);
+        } else if (t == PR_OPT) {
+            emu_scope_cycle(picker_rows_buf[core_picker_idx].ext, +1);
+        } else if (t == PR_HK) {
+            emu_hk_cap = picker_rows_buf[core_picker_idx].ext;
+            emu_hk_cap_wait = true;
+            hk_cap_first = -1;
+        } else if (t == PR_OPT_RESET) {
+            emu_scope_reset();
         } else if (t == PR_EXT_TOGGLE) {
             ext_filter_set_enabled(extf_folder, !ext_filter_get_enabled(extf_folder));
             extf_dirty = true;
@@ -4240,6 +4887,7 @@ static void handle_core_picker(void) {
     if (input_was_pressed(FROG_BTN_B)) {
         core_picker_active = false;
     }
+    if (!core_picker_active) emu_scope_flush();   /* write option changes when the overlay closes */
     /* Leaving the picker (either button) after a filter edit: the dir mtime
      * didn't move, so drop the affected cached listings by hand and rescan
      * if we are sitting inside the filtered folder. The current view's cache
@@ -4536,6 +5184,10 @@ static void handle_settings_menu(void) {
         case RT_TOGGLE:
             *r->val = (*r->val + delta + 2) % 2;
             break;
+        case RT_CHOICE:
+            *r->val = (*r->val + delta + (r->rmax + 1)) % (r->rmax + 1);
+            if (r->val == &settings_emu_aspect) emu_aspect_touched = true;
+            break;
         case RT_RANGE:
             *r->val += delta * r->rstep;
             if (*r->val < r->rmin) *r->val = r->rmin;
@@ -4608,6 +5260,10 @@ static void handle_settings_menu(void) {
         scan_apps_tab();
         return;
     }
+    if (input_was_pressed(FROG_BTN_A) && settings_rows[settings_menu_idx].type == RT_CONTROLS) {
+        actions_screen_open();
+        return;
+    }
     if (input_was_pressed(FROG_BTN_A) && settings_rows[settings_menu_idx].type == RT_ACTION) {
         remap_step = 0;
         remap_prev_raw = input_get_raw_state();
@@ -4623,7 +5279,8 @@ static void handle_settings_menu(void) {
         settings_menu_idx = settings_vis_rows[0];
         return;
     }
-    if ((input_was_pressed(FROG_BTN_A) && settings_rows[settings_menu_idx].type != RT_ACTION) ||
+    if ((input_was_pressed(FROG_BTN_A) && settings_rows[settings_menu_idx].type != RT_ACTION &&
+          settings_rows[settings_menu_idx].type != RT_CONTROLS) ||
          input_was_pressed(FROG_BTN_B)) {
         settings_save_file();
         settings_volume_commit_final();   /* reset the live-commit debounce state */
@@ -5588,6 +6245,143 @@ static void render_browser_grid(uint16_t *fb) {
     render_legend(fb, LEGEND_X_NONE, 1, 1);
 }
 
+/* ---- Settings > Action Shortcuts screen ---- */
+static bool act_capturing = false, act_cap_wait = false;
+static int act_cursor = 0, act_scroll = 0, act_cap_first = -1;
+static bool act_capture_hk = false;              /* capturing an in-game hotkey (physical bits) */
+#define ACT_ROWS (ACT_N + HKN + 1)
+static bool act_any_bindable_down(void) {
+    for (int b = 0; b < FROG_BTN_COUNT; b++)
+        if (act_bindable(b) && input_is_pressed((FrogButton)b)) return true;
+    return false;
+}
+static void actions_screen_open(void) {
+    act_cursor = 0; act_scroll = 0; act_capturing = false;
+    actions_screen_active = true;
+    settings_menu_active = false;
+}
+static void actions_screen_close(void) {
+    actions_screen_active = false;
+    act_capturing = false;
+    settings_menu_active = true;
+    settings_build_vis_rows();
+}
+static void actions_commit(ActBind nb) {
+    char msg[96];
+    int r = actions_assign(act_cursor, nb);
+    if (r == -2) { ui_toast_show("That button cannot be used"); return; }
+    if (actions_save() != 0) { ui_toast_show("Could not save shortcuts"); return; }
+    if (r >= 0) snprintf(msg, sizeof msg, "%s: %s", tr("action.swapped"), tr(act_defs[r].label));
+    else snprintf(msg, sizeof msg, "%s", tr("action.saved"));
+    ui_toast_show(msg);
+}
+static void handle_actions_screen(void) {
+    const int rows = ACT_ROWS;
+    if (act_capturing && act_capture_hk) {
+        char chord[40], msg[96];
+        int r = hk_capture_step(&act_cap_wait, chord, sizeof chord);
+        if (r == 0) return;
+        act_capturing = act_capture_hk = false;
+        if (r == -2) return;
+        if (r == -1) { ui_toast_show(tr("actions.need_chord")); return; }
+        r = hotkeys_assign(act_cursor - ACT_N, chord);
+        if (r == -2 || hotkeys_save() != 0) { ui_toast_show("Could not save hotkey"); return; }
+        if (r >= 0) snprintf(msg, sizeof msg, "%s: %s", tr("action.swapped"), tr(hk_defs[r].label));
+        else snprintf(msg, sizeof msg, "%s", tr("action.saved"));
+        ui_toast_show(msg);
+        return;
+    }
+    if (act_capturing) {
+        if (act_cap_wait) {                       /* let go of the button that opened the capture */
+            if (!act_any_bindable_down() && !input_is_pressed(FROG_BTN_A)) act_cap_wait = false;
+            return;
+        }
+        if (input_was_pressed(FROG_BTN_B)) { act_capturing = false; act_cap_first = -1; return; }
+        int rise = -1;
+        for (int b = 0; b < FROG_BTN_COUNT; b++) {
+            if (!act_bindable(b) || !input_was_pressed((FrogButton)b)) continue;
+            if (act_cap_first < 0) act_cap_first = b;
+            else if (b != act_cap_first && rise < 0) rise = b;
+        }
+        if (act_cap_first >= 0 && rise >= 0 && input_is_pressed((FrogButton)act_cap_first)) {
+            ActBind nb = { act_cap_first, rise };
+            act_capturing = false; act_cap_first = -1;
+            actions_commit(nb);
+        } else if (act_cap_first >= 0 && !input_is_pressed((FrogButton)act_cap_first)) {
+            ActBind nb = { -1, act_cap_first };
+            act_capturing = false; act_cap_first = -1;
+            actions_commit(nb);
+        }
+        return;
+    }
+    if (input_repeat(FROG_BTN_UP))   act_cursor = (act_cursor - 1 + rows) % rows;
+    if (input_repeat(FROG_BTN_DOWN)) act_cursor = (act_cursor + 1) % rows;
+    if (act_cursor < act_scroll) act_scroll = act_cursor;
+    if (act_cursor >= act_scroll + PICKER_ROWS) act_scroll = act_cursor - PICKER_ROWS + 1;
+    if (input_was_pressed(FROG_BTN_A)) {
+        if (act_cursor < ACT_N) { act_capturing = true; act_capture_hk = false; act_cap_wait = true; act_cap_first = -1; }
+        else if (act_cursor < ACT_N + HKN) { act_capturing = true; act_capture_hk = true; act_cap_wait = true; hk_cap_first = -1; }
+        else {
+            actions_reset_all(); hotkeys_reset_all();
+            ui_toast_show(actions_save() == 0 && hotkeys_save() == 0 ? tr("action.reset_done") : "Could not save shortcuts");
+        }
+    }
+    if (input_was_pressed(FROG_BTN_B)) actions_screen_close();
+}
+static void render_actions_screen(void) {
+    if (banner_is_loaded())
+        banner_render(framebuffer);
+    else
+        render_clear_screen(framebuffer);
+    render_header(framebuffer, tr("header.action_shortcuts"));
+    int y = START_Y;
+    if (act_capturing) {
+        char line[128], bt[48];
+        font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y,
+                       tr(act_cursor < ACT_N ? act_defs[act_cursor].label : hk_defs[act_cursor - ACT_N].label), COLOR_SELECT_BG);
+        y += ITEM_HEIGHT;
+        font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y, tr("actions.press"), COLOR_TEXT);
+        y += ITEM_HEIGHT;
+        font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y, tr("actions.press_hint"), COLOR_TEXT);
+        if (act_capture_hk ? (hk_cap_first >= 0 && !act_cap_wait) : (act_cap_first >= 0 && !act_cap_wait)) {
+            y += ITEM_HEIGHT;
+            snprintf(bt, sizeof bt, "%s + ...", act_capture_hk ? hk_bit_name[hk_cap_first] : input_btn_name((FrogButton)act_cap_first));
+            snprintf(line, sizeof line, "%s", bt);
+            font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y, line, COLOR_SELECT_BG);
+        }
+        render_legend(framebuffer, LEGEND_X_NONE, 0, 0);
+        return;
+    }
+    const int rows = ACT_ROWS;
+    for (int i = 0; i < PICKER_ROWS; i++) {
+        int idx = act_scroll + i;
+        if (idx >= rows) break;
+        char line[128], bt[48];
+        bool custom = false;
+        if (idx >= ACT_N && idx < ACT_N + HKN) {
+            int k = idx - ACT_N;
+            custom = hk_cur[k][0] != 0;
+            if (custom) snprintf(line, sizeof line, "%s: < %s >", tr(hk_defs[k].label), hk_cur[k]);
+            else snprintf(line, sizeof line, "%s: < %s (%s) >", tr(hk_defs[k].label), tr("actions.default"), hk_defs[k].def);
+        } else if (idx < ACT_N) {
+            act_bind_text(act_cur[idx], bt, sizeof bt);
+            custom = !act_same(act_cur[idx], act_defs[idx].def);
+            if (custom) snprintf(line, sizeof line, "%s: < %s >", tr(act_defs[idx].label), bt);
+            else snprintf(line, sizeof line, "%s: < %s (%s) >", tr(act_defs[idx].label), tr("actions.default"), bt);
+        } else {
+            snprintf(line, sizeof line, "%s", tr("actions.reset"));
+        }
+        int ry = y + i * ITEM_HEIGHT;
+        if (idx == act_cursor)
+            render_text_pillbox(framebuffer, PADDING, ry, line, COLOR_SELECT_BG, COLOR_SELECT_TEXT, 7, 0);
+        else
+            font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, ry, line,
+                           custom ? COLOR_SELECT_BG : COLOR_TEXT);
+    }
+    render_scroll_indicator(framebuffer, rows, act_cursor, PICKER_ROWS);
+    render_legend(framebuffer, LEGEND_X_NONE, 0, 0);
+}
+
 static void handle_input(void) {
     input_update();
 
@@ -5609,17 +6403,15 @@ static void handle_input(void) {
         return;
     }
 
-    static bool screenshot_chord_down;
-    static bool select_pending;
-    static bool l1_tab_pending;
-    if (input_is_pressed(FROG_BTN_SELECT) && input_is_pressed(FROG_BTN_L1)) {
-        if (!screenshot_chord_down) screenshot_pending = true;
-        screenshot_chord_down = true;
-        select_pending = false;
-        l1_tab_pending = false;
-        return;
+    /* Action shortcuts (defaults: L1/R1 tabs, X search, Y favourite, SELECT item options,
+     * SELECT+L1 screenshot).  Paused while the shortcut screen itself is capturing a binding. */
+    if (actions_screen_active) {
+        memset(act_fired, 0, sizeof act_fired);
+    } else {
+        bool chord_held = actions_update();
+        if (act_fired[ACT_SCREENSHOT]) screenshot_pending = true;
+        if (chord_held) return;
     }
-    screenshot_chord_down = false;
 
     if (port_error_active) {
         if (port_error_wait_release) {
@@ -5695,6 +6487,11 @@ static void handle_input(void) {
         return;
     }
 
+    if (actions_screen_active) {
+        handle_actions_screen();
+        return;
+    }
+
     /* Remap wizard: detect raw rising edge on any bit; B = skip this step */
     if (remap_wizard_active) {
         handle_remap_wizard();
@@ -5709,10 +6506,8 @@ static void handle_input(void) {
                        (!viewing_favourites && !viewing_search &&
                         strcmp(current_path, ROMS_PATH) == 0);
         bool treefrogui_tabs = settings_render_scheme_idx == 0;
-        if (treefrogui_tabs && input_was_pressed(FROG_BTN_L1)) l1_tab_pending = true;
-        bool prev = treefrogui_tabs && l1_tab_pending && !input_is_pressed(FROG_BTN_L1);
-        if (!treefrogui_tabs || prev) l1_tab_pending = false;
-        bool next = treefrogui_tabs && input_was_pressed(FROG_BTN_R1);
+        bool prev = treefrogui_tabs && act_fired[ACT_TAB_PREV];
+        bool next = treefrogui_tabs && act_fired[ACT_TAB_NEXT];
         if (at_tabs && prev && tab > MAIN_TAB_RECENTS) {
             int target = tab - 1;
             if (settings_apps_in_settings && target == MAIN_TAB_APPS) target--;
@@ -5815,7 +6610,7 @@ static void handle_input(void) {
     }
 
     /* X: open search. Scope = current folder (ROMS root → search everything). */
-    if (input_was_pressed(FROG_BTN_X) && !viewing_recents && !viewing_favourites && !viewing_search) {
+    if (act_fired[ACT_SEARCH] && !viewing_recents && !viewing_favourites && !viewing_search) {
         search_query[0] = '\0';
         search_kbd_r = 0; search_kbd_c = 0;
         strncpy(search_scope, current_path, sizeof(search_scope)-1);
@@ -5826,9 +6621,7 @@ static void handle_input(void) {
 
     /* SELECT: open core picker. On a ROM file → per-game override; on a system
      * folder → per-folder override. Not available in recents/favourites views. */
-    if (input_was_pressed(FROG_BTN_SELECT)) select_pending = true;
-    bool select_action = select_pending && !input_is_pressed(FROG_BTN_SELECT);
-    if (select_action) select_pending = false;
+    bool select_action = act_fired[ACT_ITEM_OPTIONS];
     if (select_action && !viewing_recents && !viewing_favourites && !viewing_search &&
         selected_index < entry_count &&
         strcmp(entries[selected_index].name, SETTINGS_ENTRY_NAME) != 0 &&
@@ -5850,17 +6643,13 @@ static void handle_input(void) {
         }
         /* Cursor lands on the active core's row (or the first core row when
          * the section is collapsed). */
-        core_picker_idx = core_choice_index_for_path(cur);
-        core_picker_current = core_picker_idx;   /* the active core, marked "* " */
+        int cur_core = core_choice_index_for_path(cur);
+        core_picker_current = cur_core;          /* the active core, marked "-> " */
         /* Keep the SELECT menu compact on entry.  Cores are the common
          * action; extension filtering remains available under its collapsible
          * section when needed. */
         extf_cores_open = true;
         extf_exts_open = false;
-        core_picker_idx += 1;                    /* +1: ">> Cores" header row */
-        core_picker_scroll = 0;
-        if (core_picker_idx >= PICKER_ROWS)
-            core_picker_scroll = core_picker_idx - PICKER_ROWS + 1;
         /* Extension whitelist block (PS1 family) sits ABOVE the core list.
          * Show it when SELECTing a filtered system folder itself, or when the
          * picker is opened on a ROM file inside one. */
@@ -5888,17 +6677,33 @@ static void handle_input(void) {
             }
         }
         extf_dirty = false;
+        /* Emulation options for this folder (system) or ROM (game); collapsed by default. */
+        emu_opt_open = false;
+        if (entries[selected_index].is_dir) {
+            emu_scope_open(false, entries[selected_index].name, NULL);
+        } else {
+            const char *lastc = strrchr(current_path, '/');
+            emu_scope_open(true, lastc ? lastc + 1 : current_path, entries[selected_index].name);
+        }
+        /* Cursor lands on the active core's row (rows are rebuilt, so no +1 arithmetic). */
+        picker_rows_build();
+        core_picker_idx = 0;
+        for (int i = 0; i < picker_rows_n; i++)
+            if (picker_rows_buf[i].type == PR_CORE && picker_rows_buf[i].core == cur_core) { core_picker_idx = i; break; }
+        core_picker_scroll = 0;
+        if (core_picker_idx >= PICKER_ROWS)
+            core_picker_scroll = core_picker_idx - PICKER_ROWS + 1;
         core_picker_active = true;
         return;
     }
 
     /* Y: Onion-style detailed/fullscreen toggle in GameSwitcher. Elsewhere it
      * keeps the existing favourite action. */
-    if (input_was_pressed(FROG_BTN_Y) && viewing_recents && settings_game_switcher) {
+    if (act_fired[ACT_FAVOURITE] && viewing_recents && settings_game_switcher) {
         game_switcher_fullscreen = !game_switcher_fullscreen;
         goto input_done;
     }
-    if (input_was_pressed(FROG_BTN_Y) && selected_index < entry_count) {
+    if (act_fired[ACT_FAVOURITE] && selected_index < entry_count) {
         if (viewing_favourites) {
             /* Remove selected favourite */
             favorites_remove_by_index(selected_index);
@@ -6721,11 +7526,18 @@ static void render_settings_menu(void) {
             break;
         }
         case RT_TOGGLE: snprintf(line, sizeof line, "%s: < %s >", tr(r->label), tr(*r->val ? "value.on" : "value.off")); break;
+        case RT_CHOICE: {
+            static const char *const aspect_names[] = { "Integer", "Native", "Fill" };
+            snprintf(line, sizeof line, "%s: < %s >", tr(r->label), aspect_names[*r->val >= 0 && *r->val <= 2 ? *r->val : 1]);
+            break;
+        }
         case RT_RANGE:
             if (r->val == &settings_font_size)
                 snprintf(line, sizeof line, "%s: < %d px >", tr(r->label), *r->val);
             else if (r->val == &settings_rtc_bump_minutes)
                 snprintf(line, sizeof line, "%s: < %d min >", tr(r->label), *r->val);
+            else if (r->val == &settings_emu_sharpness)
+                snprintf(line, sizeof line, "%s: < %d >", tr(r->label), *r->val);
             else if (r->val == &settings_battery_warn && *r->val == 0)
                 snprintf(line, sizeof line, "%s: < %s >", tr(r->label), tr("value.off"));
             else
@@ -6781,9 +7593,24 @@ static void render_core_picker(int selected_pill_y) {
         banner_render(framebuffer);
     else
         render_clear_screen(framebuffer);
-    render_header(framebuffer, tr("header.select_core"));
+    render_header(framebuffer, tr(emu_scope.supported ? "header.item_options" : "header.select_core"));
 
     int y = START_Y;
+    if (emu_hk_cap >= 0) {
+        char bt[48];
+        font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y, tr(hk_defs[emu_hk_cap].label), COLOR_SELECT_BG);
+        y += ITEM_HEIGHT;
+        font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y, tr("actions.press"), COLOR_TEXT);
+        y += ITEM_HEIGHT;
+        font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y, tr("actions.press_hint"), COLOR_TEXT);
+        if (hk_cap_first >= 0 && !emu_hk_cap_wait) {
+            y += ITEM_HEIGHT;
+            snprintf(bt, sizeof bt, "%s + ...", hk_bit_name[hk_cap_first]);
+            font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y, bt, COLOR_SELECT_BG);
+        }
+        render_legend(framebuffer, LEGEND_X_NONE, 0, 0);
+        return;
+    }
     /* subtitle: which game/folder we're overriding */
     font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, y, core_picker_title, COLOR_TEXT);
     y += ITEM_HEIGHT;
@@ -6797,12 +7624,25 @@ static void render_core_picker(int selected_pill_y) {
         if (idx >= total) break;
         const PickerRow *r = &picker_rows_buf[idx];
         char line[96];
+        bool opt_explicit = false;
         switch (r->type) {
         case PR_CORE_HDR:
             snprintf(line, sizeof(line), ">> %s", tr("picker.cores"));
             break;
         case PR_EXT_HDR:
             snprintf(line, sizeof(line), ">> %s", tr("picker.extensions"));
+            break;
+        case PR_OPT_HDR:
+            snprintf(line, sizeof(line), ">> %s", tr("picker.options"));
+            break;
+        case PR_OPT:
+            emu_opt_line(r->ext, line, sizeof(line), &opt_explicit);
+            break;
+        case PR_HK:
+            emu_hk_line(r->ext, line, sizeof(line), &opt_explicit);
+            break;
+        case PR_OPT_RESET:
+            snprintf(line, sizeof(line), "   %s", tr("picker.reset_inherit"));
             break;
         case PR_EXT_TOGGLE:
             snprintf(line, sizeof(line), "   %s: %s", tr("picker.filter_files"),
@@ -6837,7 +7677,7 @@ static void render_core_picker(int selected_pill_y) {
             break;
         }
         int ry = y + i * ITEM_HEIGHT;
-        if (r->type == PR_CORE_HDR || r->type == PR_EXT_HDR) {
+        if (r->type == PR_CORE_HDR || r->type == PR_EXT_HDR || r->type == PR_OPT_HDR) {
             /* headers: accent color; pillbox when the cursor is on them */
             if (idx == core_picker_idx)
                 render_menu_row(framebuffer, line, 0, 1, 0, ry, selected_pill_y);
@@ -6847,7 +7687,9 @@ static void render_core_picker(int selected_pill_y) {
         } else if (idx == core_picker_idx) {
             render_menu_row(framebuffer, line, 0, 1, 0, ry, selected_pill_y);
         } else {
-            font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, ry, line, COLOR_TEXT);
+            /* an explicit option (not AUTO) is drawn in the accent colour */
+            font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, PADDING, ry, line,
+                           opt_explicit ? COLOR_SELECT_BG : COLOR_TEXT);
         }
     }
     render_scroll_indicator(framebuffer, total, core_picker_idx, PICKER_ROWS);
@@ -7330,7 +8172,7 @@ void retro_run(void) {
      * sampling input at roughly 1kHz. Search/picker/remap overlays remain
      * continuously drawn for now. */
     int can_skip_idle = !(search_kbd_active || core_picker_active ||
-                          remap_wizard_active);
+                          remap_wizard_active || actions_screen_active);
     int redraw = 1;
     if (can_skip_idle) {
         static unsigned last_sig = 0; static int first = 1;
@@ -7426,6 +8268,8 @@ void retro_run(void) {
         render_extf_kbd();
     } else if (core_picker_active) {
         render_core_picker(selected_pill_y);
+    } else if (actions_screen_active) {
+        render_actions_screen();
     } else if (remap_wizard_active) {
         render_remap_wizard();
     } else if (viewing_info) {

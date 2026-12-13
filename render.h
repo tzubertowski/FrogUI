@@ -130,6 +130,9 @@ void render_tabs(uint16_t *framebuffer, int active, uint16_t header_bg);
 #define LEGEND_X_REMOVE 2
 
 // Draw menu legend at bottom
+/* Optional: returns the button text to show for a legend pill when the player has re-assigned it
+ * (which: 0 favourite, 1 search, 2 options); NULL = keep the localized text, "" = hide the pill. */
+extern const char *(*render_legend_button_hook)(int which);
 void render_legend(uint16_t *framebuffer, int x_button_mode, int show_select,
                    int show_search);
 
