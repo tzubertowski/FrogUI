@@ -35,6 +35,42 @@
   "settings.menu_sounds": "Menu Sounds",
   "settings.battery_colour_mode": "Battery Colour Mode",
   "settings.stock_battery_indicator": "原始电池指示器",
+  "settings.battery_indicator": "电池指示器",
+  "settings.battery_percentage": "电池百分比",
+  "settings.battery_percent_colour": "百分比颜色",
+  "color.white": "白色",
+  "color.black": "黑色",
+  "color.green": "绿色",
+  "color.yellow": "黄色",
+  "color.red": "红色",
+  "settings.low_battery_warning": "低电量警告",
+  "settings.battery_opacity": "电池图标不透明度",
+  "header.item_options": "核心与选项",
+  "picker.options": "选项",
+  "picker.reset_inherit": "全部恢复为自动",
+  "value.auto": "自动",
+  "settings.action_shortcuts": "操作快捷键",
+  "header.action_shortcuts": "操作快捷键",
+  "action.tab_prev": "上一个标签页",
+  "action.tab_next": "下一个标签页",
+  "action.search": "搜索",
+  "action.favourite": "收藏",
+  "action.item_options": "项目选项",
+  "action.screenshot": "截图",
+  "actions.reset": "全部重置",
+  "actions.press": "请按下新按键",
+  "actions.press_hint": "按住一个键再按另一个键可设置组合键。按 B 取消。",
+  "actions.default": "默认",
+  "actions.none": "无",
+  "action.saved": "快捷键已保存",
+  "action.swapped": "已与以下项交换",
+  "action.reset_done": "快捷键已重置",
+  "hotkey.menu": "游戏中：菜单",
+  "hotkey.save_state": "游戏中：存档状态",
+  "hotkey.load_state": "游戏中：读取状态",
+  "hotkey.fast_forward": "游戏中：快进",
+  "hotkey.rewind": "游戏中：倒带（按住）",
+  "actions.need_chord": "热键需要两个按键",
   "settings.background_images": "Background Images",
   "settings.background_dim": "Background Dim",
   "settings.wallpaper": "Wallpaper",
@@ -126,12 +162,12 @@
   ,"pico.video.mono_output": "Mono output"
   ,"pico.video.sharpness": "Sharpness"
   ,"pico.video.volume": "Volume %"
-  ,"pico.config.save_global": "Save global config"
+  ,"pico.config.save_global": "Save system config"
   ,"pico.config.save_game": "Save game config"
   ,"pico.config.delete_game": "Delete game config"
   ,"pico.config.restore_defaults": "Restore defaults"
   ,"pico.config.loaded_game": "Loaded: game config"
-  ,"pico.config.loaded_global": "Loaded: global config"
+  ,"pico.config.loaded_global": "Loaded: system config"
   ,"pico.legend.back_ok": "B-BACK   A-OKAY",
   "system.a26": "Atari 2600",
   "system.a5200": "Atari 5200",

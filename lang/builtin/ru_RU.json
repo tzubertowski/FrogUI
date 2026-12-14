@@ -35,6 +35,42 @@
   "settings.menu_sounds": "Menu Sounds",
   "settings.battery_colour_mode": "Battery Colour Mode",
   "settings.stock_battery_indicator": "Стандартный индикатор батареи",
+  "settings.battery_indicator": "Индикатор батареи",
+  "settings.battery_percentage": "Процент заряда",
+  "settings.battery_percent_colour": "Цвет процента",
+  "color.white": "Белый",
+  "color.black": "Чёрный",
+  "color.green": "Зелёный",
+  "color.yellow": "Жёлтый",
+  "color.red": "Красный",
+  "settings.low_battery_warning": "Предупреждение о разряде",
+  "settings.battery_opacity": "Непрозрачность батареи",
+  "header.item_options": "ЯДРО И ПАРАМЕТРЫ",
+  "picker.options": "ПАРАМЕТРЫ",
+  "picker.reset_inherit": "Сбросить всё на Авто",
+  "value.auto": "Авто",
+  "settings.action_shortcuts": "Быстрые действия",
+  "header.action_shortcuts": "БЫСТРЫЕ ДЕЙСТВИЯ",
+  "action.tab_prev": "Предыдущая вкладка",
+  "action.tab_next": "Следующая вкладка",
+  "action.search": "Поиск",
+  "action.favourite": "Избранное",
+  "action.item_options": "Параметры элемента",
+  "action.screenshot": "Снимок экрана",
+  "actions.reset": "Сбросить всё",
+  "actions.press": "Нажмите новую кнопку",
+  "actions.press_hint": "Удерживайте кнопку и нажмите другую для комбинации. B — отмена.",
+  "actions.default": "По умолчанию",
+  "actions.none": "Нет",
+  "action.saved": "Действие сохранено",
+  "action.swapped": "Поменяно местами с",
+  "action.reset_done": "Действия сброшены",
+  "hotkey.menu": "В игре: меню",
+  "hotkey.save_state": "В игре: сохранить состояние",
+  "hotkey.load_state": "В игре: загрузить состояние",
+  "hotkey.fast_forward": "В игре: перемотка вперёд",
+  "hotkey.rewind": "В игре: перемотка назад (удерживать)",
+  "actions.need_chord": "Нужны две кнопки",
   "settings.background_images": "Background Images",
   "settings.background_dim": "Background Dim",
   "settings.wallpaper": "Wallpaper",
@@ -126,12 +162,12 @@
   ,"pico.video.mono_output": "Mono output"
   ,"pico.video.sharpness": "Sharpness"
   ,"pico.video.volume": "Volume %"
-  ,"pico.config.save_global": "Save global config"
+  ,"pico.config.save_global": "Save system config"
   ,"pico.config.save_game": "Save game config"
   ,"pico.config.delete_game": "Delete game config"
   ,"pico.config.restore_defaults": "Restore defaults"
   ,"pico.config.loaded_game": "Loaded: game config"
-  ,"pico.config.loaded_global": "Loaded: global config"
+  ,"pico.config.loaded_global": "Loaded: system config"
   ,"pico.legend.back_ok": "B-BACK   A-OKAY",
   "system.a26": "Atari 2600",
   "system.a5200": "Atari 5200",

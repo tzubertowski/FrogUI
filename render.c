@@ -7,8 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "battery_charge.h"
+#include "battery_img.h"
 
 #ifndef min
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -164,8 +167,16 @@ void render_text_pillbox(uint16_t *framebuffer, int x, int y, const char *text,
                  text_color, is_bold);
 }
 
-void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
-                           uint16_t accent_color) {
+/* PNG decoder for the indicator image set (battery_img.h). */
+static unsigned char *battery_png_decode(const char *path, int *w, int *h) {
+  int ch = 0;
+  return stbi_load(path, w, h, &ch, 4); /* force RGBA; free()able */
+}
+
+/* Draws the glyph and returns its left edge in *left_x, or -1 if nothing was drawn. */
+static void battery_glyph(uint16_t *framebuffer, int pct, uint16_t bg_color,
+                          uint16_t accent_color, int *left_x, int *glyph_cy) {
+  *left_x = -1;
   if (!framebuffer || pct < 0)
     return;
   if (pct > 100)
@@ -174,9 +185,9 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
   extern int frogui_battery_color_mode(void);
   int charging = frogui_battery_charging();
 
-  /* Same battery glyph in both modes. "Battery Colour Mode" just changes the
-   * fill colour to a level band: green 70-100, blue 30-70, red 0-30 (charging
-   * = green). Normal mode: accent fill, red under 15%. */
+  /* "Battery Colour Mode" on: the fill follows the level (green 70-100, blue
+   * 30-69, red below 30). Off: the standard green, red only when critical
+   * (<= 15%). Charging is green either way. */
   int color_mode = frogui_battery_color_mode();
 
   /* NextUI-style: rounded body + a little terminal nub, fill proportional. */
@@ -186,6 +197,8 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
   int pad = UI_S(2);
   int x = SCREEN_WIDTH - PADDING - bw - nub_w;
   int y = 10; /* header baseline area */
+  *left_x = x;
+  *glyph_cy = y + bh / 2;
 
   uint16_t outline = accent_color;
   uint16_t green = 0x2FE6; /* charging fill */
@@ -198,7 +211,35 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
               : (pct >= 30) ? 0x041F
                             : 0xF800;
   else
-    fillcol = charging ? green : ((pct <= 15) ? 0xF800 /*red*/ : accent_color);
+    fillcol = charging ? green : ((pct <= 15) ? 0xF800 /*red*/ : green);
+
+  /* Image set (PNG files in frogui/battery/): scaled to the indicator, user-adjustable
+   * opacity.  Falls back to the drawing below when the files are missing. */
+  if (!compact) {   /* the minimal style keeps its flat accent-colour look */
+    extern int frogui_battery_opacity(void);
+    int fam, segs;
+    tf_batt_pick(color_mode, charging, pct, &fam, &segs);
+    const tf_batt_img *im = tf_batt_get(battery_png_decode, fam, segs, bw + nub_w, bh);
+    if (im) {
+      tf_batt_blit565(framebuffer, SCREEN_WIDTH, SCREEN_WIDTH, SCREEN_HEIGHT, x, y, im,
+                      frogui_battery_opacity());
+      return;
+    }
+  }
+
+  /* Plugged in: the stock look - white body, green mains plug, orange bolt
+   * (shared pixel function in battery_charge.h) instead of the level fill. */
+  if (charging && !compact) {
+    int gw = bw + nub_w;
+    for (int j = 0; j < bh; j++)
+      for (int i = 0; i < gw; i++) {
+        unsigned c = tf_plug_glyph_px(i, j, gw, bh);
+        int px = x + i, py = y + j;
+        if (c && px >= 0 && px < SCREEN_WIDTH && py >= 0 && py < SCREEN_HEIGHT)
+          framebuffer[py * SCREEN_WIDTH + px] = tf_rgb565(c);
+      }
+    return;
+  }
 
   /* body outline (rounded), hollow */
   int r = UI_S(3);
@@ -217,23 +258,25 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
     fw = inner_w;
   if (fw > 0)
     render_fill_rect(framebuffer, x + pad, y + pad, fw, bh - 2 * pad, fillcol);
+}
 
-  /* Charging bolt: a small lightning glyph centered on the body. */
-  if (charging && !compact) {
-    int cx = x + bw / 2, cy = y + bh / 2;
-    uint16_t bolt = compact ? outline : 0xFFFF;
-    int s = UI_S(1);
-    if (s < 1)
-      s = 1;
-    /* two offset triangles forming a zig-zag bolt (cheap raster) */
-    for (int i = -bh / 2 + pad; i < bh / 2 - pad; i++) {
-      int w = (i < 0) ? (bh / 2 + i) : (bh / 2 - i); /* taper */
-      int off = (i < 0) ? -s : s;
-      for (int j = -s; j <= s; j++)
-        render_fill_rect(framebuffer, cx + off + j, cy + i, 1, 1, bolt);
-      (void)w;
-    }
-  }
+void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
+                           uint16_t accent_color) {
+  extern int frogui_battery_percent_on(void);
+  extern unsigned short frogui_battery_percent_rgb(unsigned short auto_col);
+  int left = -1, cy = 0;
+  battery_glyph(framebuffer, pct, bg_color, accent_color, &left, &cy);
+  if (left < 0 || !frogui_battery_percent_on())
+    return;
+  /* "NN%" to the left of the glyph, vertically centred on it. */
+  char txt[8];
+  int baseline, cap_h;
+  snprintf(txt, sizeof txt, "%d%%", pct > 100 ? 100 : pct);
+  font_cap_metrics(&baseline, &cap_h);
+  int tw = font_measure_text(txt, 1);
+  font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, left - UI_S(5) - tw,
+                 cy - (baseline - cap_h / 2), txt,
+                 frogui_battery_percent_rgb(accent_color), 1);
 }
 
 void render_battery(uint16_t *framebuffer, int pct) {
@@ -303,6 +346,25 @@ void render_tabs(uint16_t *framebuffer, int active, uint16_t header_bg) {
                         COLOR_HEADER);
 }
 
+const char *(*render_legend_button_hook)(int which) = NULL;
+
+/* Swap the button name inside a localized legend string (" Y-FAV " or " [Y] ...") for `btn`. */
+static const char *legend_text(const char *s, int which, char *buf, size_t n) {
+  const char *btn = render_legend_button_hook ? render_legend_button_hook(which) : NULL;
+  if (!btn) return s;
+  if (!btn[0]) return NULL;
+  const char *a = NULL, *b = NULL;
+  const char *lb = strchr(s, '['), *rb = lb ? strchr(lb, ']') : NULL;
+  if (lb && rb) { a = lb + 1; b = rb; }
+  else {
+    a = s; while (*a == ' ') a++;
+    b = strchr(a, '-');
+  }
+  if (!b || b <= a) return s;
+  snprintf(buf, n, "%.*s%s%s", (int)(a - s), s, btn, b);
+  return buf;
+}
+
 void render_legend(uint16_t *framebuffer, int x_button_mode, int show_select,
                    int show_search) {
   if (!framebuffer)
@@ -332,42 +394,51 @@ void render_legend(uint16_t *framebuffer, int x_button_mode, int show_select,
   }
 
   if (x_button_mode != LEGEND_X_NONE) {
-    const char *xl = tr(x_button_mode == LEGEND_X_REMOVE ? "legend.unfavourite"
-                                                         : "legend.favourite");
-    int w = font_measure_text(xl, 1);
-    int x = anchor - w;
-    if (frogui_pillboxes_get())
-      render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
-                                w + UI_S(6), pill_h, UI_S(6),
-                                COLOR_LEGEND_BG, legend_alpha);
-    font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, xl,
-                   COLOR_LEGEND, 1);
-    anchor = x - spacing;
+    char xbuf[96];
+    const char *xl = legend_text(tr(x_button_mode == LEGEND_X_REMOVE ? "legend.unfavourite"
+                                                         : "legend.favourite"), 0, xbuf, sizeof xbuf);
+    if (xl) {
+      int w = font_measure_text(xl, 1);
+      int x = anchor - w;
+      if (frogui_pillboxes_get())
+        render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
+                                  w + UI_S(6), pill_h, UI_S(6),
+                                  COLOR_LEGEND_BG, legend_alpha);
+      font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, xl,
+                     COLOR_LEGEND, 1);
+      anchor = x - spacing;
+    }
   }
 
   if (show_select) {
-    const char *sl = tr("legend.options");
-    int w = font_measure_text(sl, 1);
-    int x = anchor - w;
-    if (frogui_pillboxes_get())
-      render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
-                                w + UI_S(6), pill_h, UI_S(6),
-                                COLOR_LEGEND_BG, legend_alpha);
-    font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, sl,
-                   COLOR_LEGEND, 1);
-    anchor = x - spacing;
+    char sbuf[96];
+    const char *sl = legend_text(tr("legend.options"), 2, sbuf, sizeof sbuf);
+    if (sl) {
+      int w = font_measure_text(sl, 1);
+      int x = anchor - w;
+      if (frogui_pillboxes_get())
+        render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
+                                  w + UI_S(6), pill_h, UI_S(6),
+                                  COLOR_LEGEND_BG, legend_alpha);
+      font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, sl,
+                     COLOR_LEGEND, 1);
+      anchor = x - spacing;
+    }
   }
 
   if (show_search) {
-    const char *xs = tr("legend.search");
-    int w = font_measure_text(xs, 1);
-    int x = anchor - w;
-    if (frogui_pillboxes_get())
-      render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
-                                w + UI_S(6), pill_h, UI_S(6),
-                                COLOR_LEGEND_BG, legend_alpha);
-    font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, xs,
-                   COLOR_LEGEND, 1);
+    char qbuf[96];
+    const char *xs = legend_text(tr("legend.search"), 1, qbuf, sizeof qbuf);
+    if (xs) {
+      int w = font_measure_text(xs, 1);
+      int x = anchor - w;
+      if (frogui_pillboxes_get())
+        render_rounded_rect_alpha(framebuffer, x - UI_S(3), legend_y,
+                                  w + UI_S(6), pill_h, UI_S(6),
+                                  COLOR_LEGEND_BG, legend_alpha);
+      font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, x, text_y, xs,
+                     COLOR_LEGEND, 1);
+    }
   }
 
   font_set_render_scale(100);
