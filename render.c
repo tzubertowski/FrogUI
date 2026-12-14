@@ -173,8 +173,10 @@ static unsigned char *battery_png_decode(const char *path, int *w, int *h) {
   return stbi_load(path, w, h, &ch, 4); /* force RGBA; free()able */
 }
 
-void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
-                           uint16_t accent_color) {
+/* Draws the glyph and returns its left edge in *left_x, or -1 if nothing was drawn. */
+static void battery_glyph(uint16_t *framebuffer, int pct, uint16_t bg_color,
+                          uint16_t accent_color, int *left_x, int *glyph_cy) {
+  *left_x = -1;
   if (!framebuffer || pct < 0)
     return;
   if (pct > 100)
@@ -195,6 +197,8 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
   int pad = UI_S(2);
   int x = SCREEN_WIDTH - PADDING - bw - nub_w;
   int y = 10; /* header baseline area */
+  *left_x = x;
+  *glyph_cy = y + bh / 2;
 
   uint16_t outline = accent_color;
   uint16_t green = 0x2FE6; /* charging fill */
@@ -254,6 +258,25 @@ void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
     fw = inner_w;
   if (fw > 0)
     render_fill_rect(framebuffer, x + pad, y + pad, fw, bh - 2 * pad, fillcol);
+}
+
+void render_battery_colors(uint16_t *framebuffer, int pct, uint16_t bg_color,
+                           uint16_t accent_color) {
+  extern int frogui_battery_percent_on(void);
+  extern unsigned short frogui_battery_percent_rgb(unsigned short auto_col);
+  int left = -1, cy = 0;
+  battery_glyph(framebuffer, pct, bg_color, accent_color, &left, &cy);
+  if (left < 0 || !frogui_battery_percent_on())
+    return;
+  /* "NN%" to the left of the glyph, vertically centred on it. */
+  char txt[8];
+  int baseline, cap_h;
+  snprintf(txt, sizeof txt, "%d%%", pct > 100 ? 100 : pct);
+  font_cap_metrics(&baseline, &cap_h);
+  int tw = font_measure_text(txt, 1);
+  font_draw_text(framebuffer, SCREEN_WIDTH, SCREEN_HEIGHT, left - UI_S(5) - tw,
+                 cy - (baseline - cap_h / 2), txt,
+                 frogui_battery_percent_rgb(accent_color), 1);
 }
 
 void render_battery(uint16_t *framebuffer, int pct) {

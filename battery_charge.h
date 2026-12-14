@@ -123,4 +123,50 @@ static inline unsigned short tf_rgb565(unsigned c)
 	return (unsigned short)(((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c >> 3) & 0x001F));
 }
 
+/* Raw /dev/check_adc1 byte -> percent, anchored on cubevol's own bar thresholds so the
+ * stock glyph and ours show the same number of bars.  cubevol (battery_monitor) computes
+ *     v = byte * 1890 * 0x10fef011 >> 36
+ * and shows 1 bar below v 1070, then 2/3/4/5 bars from v 1070/1140/1210/1280, i.e. from
+ * raw bytes 137/146/155/164.  With tf_batt_segs() = (pct + 10) / 20 those edges are the
+ * pct 30/50/70/90 below.  64 = empty and 180 = full are the measured R36SX pack limits. */
+static inline int tf_batt_raw_to_pct(int raw)
+{
+	static const short rx[] = { 64, 137, 146, 155, 164, 180 };
+	static const short py[] = {  0,  30,  50,  70,  90, 100 };
+	int i;
+	if (raw <= rx[0]) return 0;
+	if (raw >= rx[5]) return 100;
+	for (i = 1; i < 6; i++)
+		if (raw <= rx[i])
+			return py[i - 1] + (raw - rx[i - 1]) * (py[i] - py[i - 1]) / (rx[i] - rx[i - 1]);
+	return 100;
+}
+
+/* cubevol's bar count (1..5) for a raw byte; used by the host test to prove the match. */
+static inline int tf_batt_stock_bars(int raw)
+{
+	unsigned long long v = ((unsigned long long)raw * 1890ULL * 0x10fef011ULL) >> 36;
+	return v >= 1280 ? 5 : v >= 1210 ? 4 : v >= 1140 ? 3 : v >= 1070 ? 2 : 1;
+}
+
+/* Colour of the "NN%" text beside the glyph: 0 auto (the caller's theme colour), 1 white,
+ * 2 black, 3 green, 4 yellow, 5 red.  Stored in settings.txt by name. */
+#define TF_PCT_COLOR_COUNT 6
+static inline const char *tf_pct_color_name(int i)
+{
+	static const char *const n[TF_PCT_COLOR_COUNT] = { "auto", "white", "black", "green", "yellow", "red" };
+	return (i >= 0 && i < TF_PCT_COLOR_COUNT) ? n[i] : n[0];
+}
+static inline unsigned short tf_pct_color_rgb(int i, unsigned short auto_col)
+{
+	switch (i) {
+	case 1: return 0xFFFF;
+	case 2: return 0x0000;
+	case 3: return 0x2FE6;
+	case 4: return 0xFFE0;
+	case 5: return 0xF800;
+	default: return auto_col;
+	}
+}
+
 #endif

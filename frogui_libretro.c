@@ -756,12 +756,11 @@ static void fb1_clear_all(void) {
 /* Cached battery % for the header (re-read every ~2s; ADC changes slowly). Also
  * clears cubevol's battery corner each call so its glyph stays hidden. Called by
  * render_header (every screen, every frame). */
+#include "battery_charge.h"
 static int raw_to_pct(int raw) {
-    /* R36SX packs measure about 64 empty, 153 half and 180 full. */
-    if (raw <= 64) return 0;
-    if (raw <= 153) return (raw - 64) * 50 / (153 - 64);
-    if (raw < 180) return 50 + (raw - 153) * 50 / (180 - 153);
-    return 100;
+    /* Anchored on cubevol's own bar thresholds, so our glyph shows the same number of
+     * bars as the stock one (see tf_batt_raw_to_pct in battery_charge.h). */
+    return tf_batt_raw_to_pct(raw);
 }
 /* Persistent ADC fds, opened O_RDWR ONCE like cubevol (battery_adc_init) - these
  * nodes are flaky when re-opened per poll, especially check_adc2. slot 0=adc1
@@ -778,7 +777,6 @@ static int read_adc(int slot) {
     return (n == 1) ? b : -1;
 }
 
-#include "battery_charge.h"
 static int g_batt_charging = 0;
 /* TEST HOOK, compiled out unless built with -DTF_FAKE_BATTERY: /mnt/sdcard/frogui/battery_fake.txt holding
  * "<pct> [charging]" overrides the battery reading, to exercise the low-battery warning and the charging
@@ -1147,6 +1145,8 @@ static int settings_rounded_screenshots = 0;
 static int settings_battery_indicator = 1;   /* master on/off for the battery glyph */
 static int settings_battery_warn = 0;        /* low-battery warning threshold %, 0 = off */
 static int settings_battery_opacity = 100;   /* battery image opacity %, 20-100 */
+static int settings_battery_percent = 0;     /* show the percentage number beside the glyph */
+static int settings_battery_pct_color = 0;   /* its colour: 0 auto (theme), 1 white, 2 black, 3 green, 4 yellow, 5 red */
 static int settings_language;
 typedef struct {
     unsigned mask;
@@ -1187,6 +1187,8 @@ static int frogui_stock_battery_indicator(void) { return settings_stock_battery;
 static int frogui_battery_indicator_on(void) { return settings_battery_indicator; }
 static int frogui_battery_warn_pct(void) { return settings_battery_warn; }
 int frogui_battery_opacity(void) { return settings_battery_opacity; }
+int frogui_battery_percent_on(void) { return settings_battery_percent; }
+unsigned short frogui_battery_percent_rgb(unsigned short auto_col) { return tf_pct_color_rgb(settings_battery_pct_color, auto_col); }
 /* ---- Emulation options: ONE registry, three scopes ----------------------------------------------
  * The same rows (emu_rows[]) are edited at three scopes, all in picoarch's own `key = value` syntax:
  *   Global  Settings > Gameplay          /mnt/sdcard/frogui/global.cfg
@@ -1850,7 +1852,7 @@ typedef struct {
 } SRow;
 
 static const SRow settings_rows[] = {
-    { RT_HEADER, "settings.appearance" }, { RT_UI_THEME, "UI theme" }, { RT_THEME_PACK, "settings.background_theme_pack" }, { RT_SETTINGS_LAYOUT, "Settings style" }, { RT_TOGGLE, "Decorative pills", &settings_pillboxes }, { RT_ICON_PACK, "settings.icon_pack" }, { RT_TOGGLE, "settings.center_text", &settings_center_text }, { RT_TOGGLE, "settings.friendly_system_names", &settings_friendly_names }, { RT_FONT, "settings.font" }, { RT_RANGE, "settings.font_size", &settings_font_size, 18, 26, 1 }, { RT_TOGGLE, "settings.battery_indicator", &settings_battery_indicator }, { RT_RANGE, "settings.low_battery_warning", &settings_battery_warn, 0, 50, 5 }, { RT_RANGE, "settings.battery_opacity", &settings_battery_opacity, 20, 100, 5 }, { RT_TOGGLE, "settings.battery_colour_mode", &settings_battery_color }, { RT_TOGGLE, "settings.stock_battery_indicator", &settings_stock_battery }, { RT_TOGGLE, "settings.background_images", &settings_backgrounds }, { RT_RANGE, "settings.background_dim", &settings_background_dim, 0, 100, 5 }, { RT_WALLPAPER, "settings.wallpaper" }, { RT_WALLFIT, "settings.background_image_fit" },
+    { RT_HEADER, "settings.appearance" }, { RT_UI_THEME, "UI theme" }, { RT_THEME_PACK, "settings.background_theme_pack" }, { RT_SETTINGS_LAYOUT, "Settings style" }, { RT_TOGGLE, "Decorative pills", &settings_pillboxes }, { RT_ICON_PACK, "settings.icon_pack" }, { RT_TOGGLE, "settings.center_text", &settings_center_text }, { RT_TOGGLE, "settings.friendly_system_names", &settings_friendly_names }, { RT_FONT, "settings.font" }, { RT_RANGE, "settings.font_size", &settings_font_size, 18, 26, 1 }, { RT_TOGGLE, "settings.battery_indicator", &settings_battery_indicator }, { RT_TOGGLE, "settings.battery_percentage", &settings_battery_percent }, { RT_CHOICE, "settings.battery_percent_colour", &settings_battery_pct_color, 0, TF_PCT_COLOR_COUNT - 1, 1 }, { RT_RANGE, "settings.low_battery_warning", &settings_battery_warn, 0, 50, 5 }, { RT_RANGE, "settings.battery_opacity", &settings_battery_opacity, 20, 100, 5 }, { RT_TOGGLE, "settings.battery_colour_mode", &settings_battery_color }, { RT_TOGGLE, "settings.stock_battery_indicator", &settings_stock_battery }, { RT_TOGGLE, "settings.background_images", &settings_backgrounds }, { RT_RANGE, "settings.background_dim", &settings_background_dim, 0, 100, 5 }, { RT_WALLPAPER, "settings.wallpaper" }, { RT_WALLFIT, "settings.background_image_fit" },
     { RT_HEADER, "settings.general" }, { RT_LANGUAGE, "settings.language", &settings_language }, { RT_RANGE, "settings.brightness", &settings_brightness, 0, 100, SETTINGS_BRIGHTNESS_STEP }, { RT_TOGGLE, "settings.animations", &settings_anim }, { RT_TOGGLE, "settings.menu_sounds", &settings_menu_sounds }, { RT_TOGGLE, "settings.hide_extensions", &settings_hide_extensions }, { RT_TOGGLE, "settings.hide_empty_folders", &settings_hide_empty },
     { RT_HEADER, "settings.library" }, { RT_TOGGLE, "Apps in Settings", &settings_apps_in_settings }, { RT_OPEN_APPS, "Open Apps" }, { RT_ROM_SOURCE, "settings.rom_source" }, { RT_OTG_STATUS, "settings.otg_storage" }, { RT_TOGGLE, "settings.game_switcher", &settings_game_switcher }, { RT_TOGGLE, "Rounded recents screenshots", &settings_rounded_screenshots }, { RT_TOGGLE, "settings.start_in_recents", &settings_load_recents },
     { RT_HEADER, "settings.gameplay" }, { RT_TOGGLE, "settings.quick_resume", &settings_quick_resume }, { RT_TOGGLE, "settings.autosave_autoload", &settings_autosave_autoload }, { RT_TOGGLE, "settings.custom_aspect_ratios", &settings_custom_aspect_ratios }, { RT_CHOICE, "pico.video.aspect_ratio", &settings_emu_aspect, 0, 2, 1 }, { RT_RANGE, "pico.video.sharpness", &settings_emu_sharpness, 0, 10, 1 }, { RT_TOGGLE, "pico.video.show_fps", &settings_emu_fps }, { RT_TOGGLE, "pico.video.show_cpu", &settings_emu_cpu }, { RT_TOGGLE, "pico.video.fast_forward", &settings_emu_ff }, { RT_TOGGLE, "pico.video.rewind", &settings_emu_rewind },
@@ -2496,6 +2498,12 @@ static void settings_load_file(void) {
             settings_stock_battery = (strcmp(val, "on") == 0) ? 1 : 0;
         } else if (strcmp(line, "battery_indicator") == 0) {
             settings_battery_indicator = (strcmp(val, "off") == 0) ? 0 : 1;
+        } else if (strcmp(line, "battery_percent") == 0) {
+            settings_battery_percent = (strcmp(val, "on") == 0) ? 1 : 0;
+        } else if (strcmp(line, "battery_percent_color") == 0) {
+            settings_battery_pct_color = 0;
+            for (int ci = 1; ci < TF_PCT_COLOR_COUNT; ci++)
+                if (strcmp(val, tf_pct_color_name(ci)) == 0) settings_battery_pct_color = ci;
         } else if (strcmp(line, "battery_warn") == 0) {
             int w = atoi(val);
             settings_battery_warn = w < 0 ? 0 : (w > 100 ? 100 : w);
@@ -2692,6 +2700,8 @@ static void settings_save_file(void) {
     fprintf(f, "battery_color=%s\n", onoff_names[settings_battery_color]);
     fprintf(f, "stock_battery=%s\n", onoff_names[settings_stock_battery]);
     fprintf(f, "battery_indicator=%s\n", onoff_names[settings_battery_indicator]);
+    fprintf(f, "battery_percent=%s\n", onoff_names[settings_battery_percent]);
+    fprintf(f, "battery_percent_color=%s\n", tf_pct_color_name(settings_battery_pct_color));
     fprintf(f, "battery_warn=%d\n", settings_battery_warn);
     fprintf(f, "battery_opacity=%d\n", settings_battery_opacity);
     fprintf(f, "game_switcher=%s\n", onoff_names[settings_game_switcher]);
@@ -7528,6 +7538,11 @@ static void render_settings_menu(void) {
         case RT_TOGGLE: snprintf(line, sizeof line, "%s: < %s >", tr(r->label), tr(*r->val ? "value.on" : "value.off")); break;
         case RT_CHOICE: {
             static const char *const aspect_names[] = { "Integer", "Native", "Fill" };
+            static const char *const pct_color_keys[TF_PCT_COLOR_COUNT] = { "value.auto", "color.white", "color.black", "color.green", "color.yellow", "color.red" };
+            if (r->val == &settings_battery_pct_color) {
+                snprintf(line, sizeof line, "%s: < %s >", tr(r->label), tr(pct_color_keys[*r->val >= 0 && *r->val < TF_PCT_COLOR_COUNT ? *r->val : 0]));
+                break;
+            }
             snprintf(line, sizeof line, "%s: < %s >", tr(r->label), aspect_names[*r->val >= 0 && *r->val <= 2 ? *r->val : 1]);
             break;
         }
